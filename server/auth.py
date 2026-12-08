@@ -1,0 +1,507 @@
+"""Accounts: register, email confirmation, login, password reset, sessions, API keys."""
+import asyncio
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import math
+import re
+import secrets
+import time
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from . import config, link, mail
+from .db import db, one, rows, sha
+
+router = APIRouter(prefix="/api/auth")
+SESSION_SECONDS = 30 * 86400
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+# ---- passwords (stdlib scrypt, ~16 MB / ~50 ms per hash) ----
+
+def _scrypt(password: str, salt: bytes) -> bytes:
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+
+
+async def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    return f"scrypt${salt.hex()}${(await asyncio.to_thread(_scrypt, password, salt)).hex()}"
+
+
+async def check_password(password: str, stored: str) -> bool:
+    _, salt, digest = stored.split("$")
+    return hmac.compare_digest((await asyncio.to_thread(_scrypt, password, bytes.fromhex(salt))).hex(), digest)
+
+
+DUMMY_HASH = f"scrypt${'00' * 16}${_scrypt('x', bytes(16)).hex()}"  # checked for unknown emails, so timing doesn't reveal accounts
+
+
+# ---- abuse protection ----
+
+_hits: dict[str, list[float]] = {}
+
+
+def allow(key: str, n: int, per: float) -> bool:
+    # shortcut: in-memory, per process, resets on restart; fine for one container, use Redis if you ever run several
+    now = time.time()
+    recent = [t for t in _hits.get(key, ()) if t > now - per]  # .get: never store an empty list
+    if len(_hits) > 50_000:
+        for k in [k for k, v in _hits.items() if v[-1] < now - 3600]:
+            del _hits[k]
+    if len(recent) >= n:
+        return False
+    _hits[key] = recent + [now]
+    return True
+
+
+def limit(key: str, n: int, per: float):
+    if not allow(key, n, per):
+        raise HTTPException(429, "Too many attempts. Wait a while and try again")
+
+
+def limit_commands(key: str):
+    """Never call this for a stop: stopping is always allowed."""
+    if not allow(f"commands:{key}", *config.MAX_COMMANDS):
+        raise HTTPException(429, "Too many commands. Slow down")
+
+
+def client_ip(request: Request) -> str:
+    # Trust X-Real-IP (set by nginx) only from a private/loopback peer, so a client hitting the port directly can't fake it
+    peer = request.client.host if request.client else "?"
+    try:
+        trusted = ipaddress.ip_address(peer).is_private
+    except ValueError:
+        trusted = False
+    return (trusted and request.headers.get("x-real-ip")) or peer
+
+
+async def verify_turnstile(token: str, ip: str):
+    if not config.TURNSTILE_SECRET:
+        return
+
+    def call():
+        data = urlencode({"secret": config.TURNSTILE_SECRET, "response": token, "remoteip": ip}).encode()
+        with urlopen("https://challenges.cloudflare.com/turnstile/v0/siteverify", data, timeout=10) as r:
+            return json.load(r)
+
+    try:
+        ok = (await asyncio.to_thread(call)).get("success")
+    except Exception:
+        ok = False
+    if not ok:
+        raise HTTPException(400, "The captcha check failed. Try again")
+
+
+# ---- two-factor codes (set up in totp.py) ----
+
+def totp_code(secret: str, step: int) -> str:
+    digest = hmac.digest(base64.b32decode(secret), step.to_bytes(8, "big"), "sha1")
+    at = digest[-1] & 15
+    return f"{(int.from_bytes(digest[at:at + 4], 'big') & 0x7FFFFFFF) % 1_000_000:06}"
+
+
+def match_step(secret: str, code: str, after: int = 0) -> int | None:
+    """The 30 s step this code belongs to (now, or one either side for clock drift), if it's later than `after`."""
+    code, now = re.sub(r"\s", "", code).encode(), int(time.time() // 30)
+    return next((s for s in (now - 1, now, now + 1)
+                 if s > after and hmac.compare_digest(totp_code(secret, s).encode(), code)), None)
+
+
+def check_second_factor(user_id: int, code: str):
+    """Accept an authenticator code or a recovery code, each only once. Does nothing if two-factor login is off."""
+    user = one("SELECT totp_secret, totp_last, recovery_codes FROM users WHERE id = ?", user_id)  # fresh, so a code can't be raced
+    if not user or user["totp_last"] is None:
+        return
+    limit(f"totp:{user_id}", 10, 900)
+    if step := match_step(user["totp_secret"], code, user["totp_last"]):
+        db.execute("UPDATE users SET totp_last = ? WHERE id = ?", (step, user_id))
+        return
+    left, used = json.loads(user["recovery_codes"]), sha(re.sub(r"[\s-]", "", code).lower())
+    if used not in left:
+        raise HTTPException(403, "Wrong code, or it was already used")
+    left.remove(used)
+    db.execute("UPDATE users SET recovery_codes = ? WHERE id = ?", (json.dumps(left), user_id))
+
+
+# ---- sessions and the current user ----
+
+def start_session(response: Response, user_id: int):
+    token = secrets.token_urlsafe(32)
+    db.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
+    db.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+               (sha(token), user_id, time.time() + SESSION_SECONDS))
+    response.set_cookie("session", token, max_age=SESSION_SECONDS, httponly=True,
+                        secure=config.SECURE_COOKIES, samesite="lax")
+
+
+def shown_name(user) -> str | None:
+    """How other people see an account. The @ marks a real account: share-link nicknames can't start with one."""
+    return f"@{user['username']}" if user["username"] else None
+
+
+def is_admin(user) -> bool:
+    return bool(config.ADMIN_EMAIL) and user["email"] == config.ADMIN_EMAIL
+
+
+bearer = HTTPBearer(auto_error=False, description="An API key from the API tab, e.g. ss_...")
+SCOPES = ("read", "control", "manage")
+
+
+async def current_user(request: Request, cred: HTTPAuthorizationCredentials | None = Depends(bearer)) -> dict:
+    """Session cookie (browser) or `Authorization: Bearer <API key>` (scripts).
+    user["key"] is the API key row (None for the browser), so endpoints can check its permissions and limits."""
+    user = key = None
+    if cred:
+        if key := one("SELECT * FROM api_keys WHERE key_hash = ?", sha(cred.credentials)):
+            user = one("SELECT * FROM users WHERE id = ?", key["user_id"])
+            db.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (time.time(), key["id"]))
+    elif token := request.cookies.get("session"):
+        user = one("SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id "
+                   "WHERE s.token_hash = ? AND s.expires_at > ?", sha(token), time.time())
+    if not user or user["disabled"] or not user["confirmed"]:
+        raise HTTPException(401, "Log in first, or send a valid API key as `Authorization: Bearer <key>`")
+    return {**user, "key": key and {**key, "scopes": json.loads(key["scopes"])}}
+
+
+def requires(scope: str):
+    """Dependency: the browser can do anything; an API key needs this permission."""
+    async def check(user: dict = Depends(current_user)) -> dict:
+        if user["key"] and scope not in user["key"]["scopes"]:
+            raise HTTPException(403, f"This API key doesn't have the '{scope}' permission")
+        return user
+    return check
+
+
+async def browser_user(user: dict = Depends(current_user)) -> dict:
+    """Account settings and API keys themselves can't be changed with an API key, so a leaked key can't escalate."""
+    if user["key"]:
+        raise HTTPException(403, "Do this on the website, not with an API key")
+    return user
+
+
+async def admin_user(user: dict = Depends(browser_user)) -> dict:
+    if not is_admin(user):
+        raise HTTPException(403, "Admins only")
+    return user
+
+
+async def end_account(user_id: int):
+    """Log a user out everywhere and drop their devices' connections (used by disable and delete)."""
+    db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    for d in rows("SELECT id FROM devices WHERE user_id = ?", user_id):
+        await link.kick(d["id"])
+
+
+async def erase_account(user_id: int):
+    """Delete a user and everything about them, including what the database's cascade can't reach."""
+    await end_account(user_id)
+    for d in rows("SELECT id FROM devices WHERE user_id = ?", user_id):
+        link.logs.pop(d["id"], None)
+    # their name in the logs of people whose share links they used
+    db.execute("UPDATE logs SET who = 'Deleted user' WHERE who = (SELECT '@' || username FROM users WHERE id = ?)", (user_id,))
+    db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+
+# ---- emailed one-time links (token goes in the URL fragment, so it never reaches server logs) ----
+
+def make_link(user_id: int, purpose: str, hours: float) -> str:
+    token = secrets.token_urlsafe(32)
+    db.execute("DELETE FROM email_tokens WHERE user_id = ? AND purpose = ?", (user_id, purpose))  # only the newest link works
+    db.execute("INSERT INTO email_tokens (token_hash, user_id, purpose, expires_at) VALUES (?, ?, ?, ?)",
+               (sha(token), user_id, purpose, time.time() + hours * 3600))
+    return f"{config.BASE_URL}/{purpose}#{token}"
+
+
+def link_user(token: str, purpose: str) -> int:
+    row = one("SELECT user_id FROM email_tokens WHERE token_hash = ? AND purpose = ? AND expires_at > ?",
+              sha(token), purpose, time.time())
+    if not row:
+        raise HTTPException(400, "This link is invalid or has expired")
+    return row["user_id"]
+
+
+def use_link(token: str, purpose: str) -> int:
+    user_id = link_user(token, purpose)
+    db.execute("DELETE FROM email_tokens WHERE token_hash = ?", (sha(token),))
+    return user_id
+
+
+async def send_capped(email: str, subject: str, body: str):
+    """At most 3 emails per address per hour. Over the cap we skip silently: an error here would reveal the account exists."""
+    if allow(f"mail:{email}", 3, 3600):
+        await mail.send(email, subject, body)
+
+
+async def send_confirm(user_id: int, email: str):
+    await send_capped(email, "Confirm your Shocky account",
+                    f"Confirm your email to finish creating your account:\n\n{make_link(user_id, 'confirm', 24)}\n\n"
+                    "The link works for 24 hours. If you didn't sign up, ignore this email.")
+
+
+# ---- endpoints ----
+
+class Credentials(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+    turnstile: str = ""
+    code: str = Field("", max_length=32)  # login with two-factor on
+
+
+class SignUp(Credentials):
+    username: str = Field(max_length=100)
+    invite: str = Field("", max_length=100)
+
+
+class NewPassword(BaseModel):
+    token: str = Field(max_length=100)
+    password: str = Field(min_length=10, max_length=200)
+    code: str = Field("", max_length=32)  # reset with two-factor on
+
+
+class EmailOnly(BaseModel):
+    email: str = Field(max_length=254)
+    turnstile: str = ""
+
+
+class Password(BaseModel):
+    password: str = Field(max_length=200)
+
+
+def clean_email(email: str) -> str:
+    email = email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "Enter a valid email address")
+    return email
+
+
+@router.get("/config")
+async def public_config():
+    return {"turnstile_site_key": config.TURNSTILE_SITE_KEY, "registration_open": config.REGISTRATION_OPEN,
+            "contact": config.CONTACT}
+
+
+def purge_invites():
+    # a day late, so someone who signed up just in time can still confirm their email
+    db.execute("DELETE FROM invites WHERE expires_at < ?", (time.time() - 86400,))
+
+
+def free_username(name: str, user_id: int = 0) -> str:
+    """Check a wanted username. Unconfirmed accounts can't hold one: they give it up here and choose again if they ever confirm."""
+    name = name.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,20}", name):
+        raise HTTPException(400, "Use 3 to 20 letters, numbers, - or _ for your username")
+    if one("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE AND confirmed = 1 AND id != ?", name, user_id):
+        raise HTTPException(409, "That username is taken")
+    db.execute("UPDATE users SET username = NULL WHERE username = ? COLLATE NOCASE AND confirmed = 0", (name,))
+    return name
+
+
+def activate(user_id: int):
+    """Confirm an account, using up the invite it signed up with."""
+    user = one("SELECT confirmed, invite FROM users WHERE id = ?", user_id)
+    if user["confirmed"]:
+        return
+    if user["invite"] and not db.execute("DELETE FROM invites WHERE token_hash = ?", (user["invite"],)).rowcount \
+            and not config.REGISTRATION_OPEN:
+        raise HTTPException(403, "Your invite was cancelled, has expired or was already used. Ask for a new one")
+    db.execute("UPDATE users SET confirmed = 1, invite = NULL WHERE id = ?", (user_id,))
+
+
+@router.post("/register")
+async def register(body: SignUp, request: Request):
+    ip = client_ip(request)
+    limit(f"register:{ip}", 10, 3600)
+    invite = sha(body.invite) if body.invite else None
+    if invite and not one("SELECT 1 FROM invites WHERE token_hash = ? AND expires_at > ?", invite, time.time()):
+        invite = None
+    if not invite and not config.REGISTRATION_OPEN:
+        raise HTTPException(403, "This invite was cancelled, has expired or was already used. Ask for a new one"
+                            if body.invite else "Sign-ups are closed")
+    await verify_turnstile(body.turnstile, ip)
+    email = clean_email(body.email)
+    if len(body.password) < 10:
+        raise HTTPException(400, "Use a password of at least 10 characters")
+    pw_hash = await hash_password(body.password)
+    # No awaits from here until the account is written, so two sign-ups can't race for a name or email
+    username = free_username(body.username)
+    user = one("SELECT * FROM users WHERE email = ?", email)
+    # Same answer whether or not the email exists, so sign-up can't be used to find accounts.
+    if user and user["confirmed"]:
+        await send_capped(email, "Shocky sign-up attempt",
+                        f"Someone tried to create an account with this email, but you already have one.\n\n"
+                        f"Log in: {config.BASE_URL}/login\nForgot your password? {config.BASE_URL}/forgot")
+    elif user:  # unconfirmed: never take this password (it may not be the owner's); the inbox owner sets one instead
+        db.execute("UPDATE users SET username = ?, invite = ? WHERE id = ?", (username, invite, user["id"]))
+        await send_capped(email, "Finish creating your Shocky account",
+                          f"Set your password to finish creating your account:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
+                          "The link works for 1 hour. If you didn't sign up, ignore this email.")
+    else:
+        cur = db.execute("INSERT INTO users (email, pw_hash, created_at, username, invite) VALUES (?, ?, ?, ?, ?)",
+                         (email, pw_hash, time.time(), username, invite))
+        await send_confirm(cur.lastrowid, email)
+    return {"ok": True}
+
+
+@router.post("/confirm")
+async def confirm(body: NewPassword, response: Response):
+    """Needs the sign-up password too, so an inbox owner can't confirm an account someone else made with their email."""
+    user = one("SELECT pw_hash FROM users WHERE id = ?", link_user(body.token, "confirm"))
+    if not await check_password(body.password, user["pw_hash"]):
+        raise HTTPException(403, "Wrong password. Enter the one you signed up with, or use Forgot password")
+    activate(link_user(body.token, "confirm"))
+    user_id = use_link(body.token, "confirm")  # only now, so a typo doesn't burn the link
+    start_session(response, user_id)
+    return {"ok": True}
+
+
+@router.post("/login")
+async def login(body: Credentials, request: Request, response: Response):
+    ip, email = client_ip(request), body.email.strip().lower()
+    limit(f"login:{ip}", 10, 900)
+    limit(f"login:{email}", 10, 900)
+    await verify_turnstile(body.turnstile, ip)
+    user = one("SELECT * FROM users WHERE email = ?", email)
+    if not await check_password(body.password, user["pw_hash"] if user else DUMMY_HASH) or not user:
+        raise HTTPException(401, "Wrong email or password")
+    if user["disabled"]:
+        raise HTTPException(403, "This account is disabled")
+    if not user["confirmed"]:
+        await send_confirm(user["id"], email)
+        raise HTTPException(403, "Confirm your email first. We sent you a new link")
+    if user["totp_last"] is not None and not body.code:
+        return {"ok": False, "totp": True}  # right password; the page now asks for the code
+    check_second_factor(user["id"], body.code)
+    start_session(response, user["id"])
+    return {"ok": True}
+
+
+@router.post("/logout")
+async def logout(request: Request, response: Response):
+    if token := request.cookies.get("session"):
+        db.execute("DELETE FROM sessions WHERE token_hash = ?", (sha(token),))
+    response.delete_cookie("session")
+    return {"ok": True}
+
+
+@router.post("/forgot")
+async def forgot(body: EmailOnly, request: Request):
+    ip = client_ip(request)
+    limit(f"forgot:{ip}", 5, 3600)
+    await verify_turnstile(body.turnstile, ip)
+    email = clean_email(body.email)
+    user = one("SELECT * FROM users WHERE email = ? AND disabled = 0", email)
+    if user:
+        await send_capped(email, "Reset your Shocky password",
+                        f"Set a new password here:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
+                        "The link works for 1 hour. If you didn't ask for this, ignore this email.")
+    return {"ok": True}  # same answer either way
+
+
+@router.post("/reset")
+async def reset(body: NewPassword, response: Response):
+    user_id = link_user(body.token, "reset")
+    if one("SELECT totp_last FROM users WHERE id = ?", user_id)["totp_last"] is not None and not body.code:
+        return {"ok": False, "totp": True}
+    check_second_factor(user_id, body.code)  # else access to the inbox alone would get around two-factor login
+    activate(user_id)
+    use_link(body.token, "reset")
+    db.execute("UPDATE users SET pw_hash = ? WHERE id = ?", (await hash_password(body.password), user_id))
+    db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))  # log out everywhere else
+    db.execute("DELETE FROM api_keys WHERE user_id = ?", (user_id,))  # keys too, or an intruder's key survives the reset
+    await link.revoke_tickets(user_id)
+    start_session(response, user_id)
+    return {"ok": True}
+
+
+@router.get("/me")
+async def me(user: dict = Depends(current_user)):
+    """Who you are, and the permissions of the API key you're using (null in the browser)."""
+    key = user["key"] and {"name": user["key"]["name"], "scopes": user["key"]["scopes"]}
+    # no email for API keys: apps and the people behind them don't need it
+    return {"username": user["username"], "email": None if key else user["email"], "is_admin": is_admin(user), "key": key,
+            "username_locked_until": username_locked_until(user), "totp": user["totp_last"] is not None}
+
+
+def username_locked_until(user) -> float | None:
+    until = (user["username_changed_at"] or 0) + config.USERNAME_DAYS * 86400
+    return until if until > time.time() else None
+
+
+class Username(BaseModel):
+    username: str = Field(max_length=100)
+
+
+@router.post("/username")
+async def set_username(body: Username, user: dict = Depends(browser_user)):
+    limit(f"username:{user['id']}", 20, 3600)
+    name = free_username(body.username, user["id"])
+    if name == user["username"]:
+        return {"ok": True}
+    if until := username_locked_until(user):
+        raise HTTPException(403, f"You can change your username again in {math.ceil((until - time.time()) / 86400)} days")
+    db.execute("UPDATE users SET username = ?, username_changed_at = ? WHERE id = ?",
+               (name, time.time() if user["username"] else None, user["id"]))
+    if old := shown_name(user):  # rename in logs too, so the old name can't point at whoever takes it next
+        db.execute("UPDATE logs SET who = ? WHERE who = ?", ("@" + name, old))
+    return {"ok": True}
+
+
+class NewKey(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    scopes: list[Literal["read", "control", "manage"]] = Field(min_length=1)
+    shocker_ids: list[int] | None = Field(None, max_length=config.MAX_SHOCKERS, description="null = all, including ones added later")
+    types: list[Literal["shock", "vibrate", "beep"]] = ["shock", "vibrate", "beep"]
+    max_intensity: int = Field(100, ge=0, le=100)
+    max_duration_ms: int = Field(config.MAX_DURATION_MS, ge=300, le=config.MAX_DURATION_MS)
+
+
+@router.get("/keys")
+async def list_keys(user: dict = Depends(browser_user)):
+    keys = rows("SELECT id, name, scopes, shocker_ids, types, max_intensity, max_duration_ms, created_at, last_used_at "
+                "FROM api_keys WHERE user_id = ? ORDER BY id", user["id"])
+    for k in keys:
+        k["scopes"], k["types"] = json.loads(k["scopes"]), json.loads(k["types"])
+        k["shocker_ids"] = k["shocker_ids"] and json.loads(k["shocker_ids"])
+    return keys
+
+
+@router.post("/keys")
+async def add_key(body: NewKey, user: dict = Depends(browser_user)):
+    from .shares import owned_shockers  # here, not at the top: shares imports auth
+    ids = None if body.shocker_ids is None else sorted(set(body.shocker_ids))
+    if ids is not None and len(owned_shockers(user["id"], ids)) != len(ids):
+        raise HTTPException(404, "No such shocker")
+    if one("SELECT COUNT(*) n FROM api_keys WHERE user_id = ?", user["id"])["n"] >= config.MAX_KEYS:
+        raise HTTPException(400, f"You can have up to {config.MAX_KEYS} API keys")
+    key = "ss_" + secrets.token_urlsafe(32)
+    db.execute("INSERT INTO api_keys (user_id, name, key_hash, scopes, shocker_ids, types, max_intensity, max_duration_ms, "
+               "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               (user["id"], body.name, sha(key), json.dumps([s for s in SCOPES if s in body.scopes]),
+                None if ids is None else json.dumps(ids), json.dumps(sorted(set(body.types))),
+                body.max_intensity, body.max_duration_ms, time.time()))
+    return {"key": key}  # shown once; only the hash is kept
+
+
+@router.delete("/keys/{key_id}")
+async def delete_key(key_id: int, user: dict = Depends(browser_user)):
+    db.execute("DELETE FROM api_keys WHERE id = ? AND user_id = ?", (key_id, user["id"]))
+    await link.revoke_tickets(user["id"])
+    return {"ok": True}
+
+
+@router.post("/delete-account")
+async def delete_account(body: Password, response: Response, user: dict = Depends(browser_user)):
+    if not await check_password(body.password, user["pw_hash"]):
+        raise HTTPException(403, "Wrong password")
+    await erase_account(user["id"])
+    response.delete_cookie("session")
+    return {"ok": True}

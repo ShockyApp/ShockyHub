@@ -1,0 +1,6 @@
+.venv
+.git
+data
+firmware/.pio
+.env
+**/__pycache__

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Shared controls</title>
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/ui.css">
+<script src="/static/ui.js"></script>
+</head>
+<body>
+<main id="app" class="share"></main>
+<script>
+const token = location.pathname.split("/").pop();
+const app = document.getElementById("app");
+const NICK = "shocky-nickname";  // remembered in this browser, sent with each command so the owner's log shows who it was
+
+Promise.all([request(`/api/s/${token}`), request("/api/auth/me").catch(() => null)]).then(([s, me]) => {
+  // Cooldown: everyone on the link shares it, so the server says how long is left. Stop stays enabled.
+  let readyAt = 0;
+  const ready = h("p", { class: "dim" });
+  const tick = () => {
+    const left = Math.ceil((readyAt - performance.now()) / 1000);
+    app.querySelectorAll(".actions button[data-type]").forEach((b) => (b.disabled = left > 0));
+    ready.textContent = left > 0 ? `Ready in ${left} s` : "Ready";
+  };
+  const wait = (seconds) => { readyAt = performance.now() + seconds * 1000; tick(); };
+  const send = async (body) => {
+    try {
+      const r = await request(`/api/s/${token}/control`, { method: "POST", body: { ...body, nickname: localStorage.getItem(NICK) || "" } });
+      wait(r.wait_s);
+    } catch (e) {
+      if (e.status === 429) request(`/api/s/${token}`).then((r) => wait(r.wait_s)).catch(() => {});  // someone else just used it
+      throw e;
+    }
+  };
+  const limits = [`Up to ${s.max_intensity}%`, `up to ${(s.max_duration_ms / 1000).toFixed(1)} s`,
+    s.cooldown_s ? `${s.cooldown_s} s cooldown` : null, s.expires_at ? `link expires ${when(s.expires_at)}` : null].filter(Boolean);
+
+  // Logged in: the server names you by your account. Otherwise ask for a nickname before showing the controls.
+  const render = () => {
+    const nick = localStorage.getItem(NICK);
+    const who = me?.username ? h("p", { class: "dim" }, `Signed in as ${me.username}`)
+      : nick ? h("p", { class: "dim" }, `You're ${nick} · `, h("a", { href: "#", onclick: (e) => { e.preventDefault(); ask(nick); } }, "Change"))
+      : null;
+    app.replaceChildren(...nodes([
+      h("header", { class: "top" }, h("h1", {}, s.name), h("p", { class: "meta" }, limits.join(" · ")), who, s.cooldown_s ? ready : null),
+      me?.username || nick ? h("div", { class: "stack" }, s.shockers.map((x) => controlCard(x, s, send))) : nickForm()]));
+    tick();
+  };
+  const nickForm = (current = "") => h("form", { class: "card", onsubmit: (e) => {
+      e.preventDefault();
+      localStorage.setItem(NICK, e.target.elements.nick.value.trim());
+      render();
+    } },
+    h("div", { class: "head" }, h("strong", {}, "What should we call you?")),
+    h("p", { class: "dim" }, "The person who shared this link sees this name next to what you send. It's saved in this browser. By continuing you confirm you're 18 or over and agree to the ",
+      h("a", { href: "/terms", target: "_blank" }, "terms and privacy policy"), "."),
+    h("div", { class: "fields" },
+      h("label", { class: "field" }, h("span", {}, "Nickname"),
+        h("input", { name: "nick", required: true, maxlength: 32, autocomplete: "nickname", value: current, autofocus: true })),
+      h("button", { class: "stop" }, "Continue")));
+  const ask = (current) => {
+    app.replaceChildren(app.firstChild, nickForm(current));
+    app.querySelector("input[name=nick]").focus();
+  };
+  render();
+  wait(s.wait_s);
+  setInterval(tick, 250);
+}).catch((e) => app.replaceChildren(h("header", { class: "top" },
+  h("h1", {}, e.status === 403 ? "This link is paused" : "This link no longer works"),
+  h("p", { class: "dim" }, e.status === 403 ? "Whoever sent it can unpause it. Reload this page to check again." : "Ask whoever sent it for a new one"))));
+</script>
+</body>
+</html>

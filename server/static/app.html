@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shocky</title>
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/ui.css">
+<script src="/static/ui.js"></script>
+<script src="/static/setup.js"></script>
+<script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+</head>
+<body>
+<header class="top">
+  <span class="wordmark"><img src="/static/logo.svg" alt="">Shocky</span>
+  <nav class="tabs" id="tabs"></nav>
+  <button class="quiet push" id="logout">Log out</button>
+</header>
+<main id="app"></main>
+<script>
+const app = document.getElementById("app");
+const api = (path, opts) => request(path, opts).catch((e) => {
+  if (e.status === 401) location.replace("/login");
+  throw e;
+});
+const field = (form, name) => form.elements[name].value.trim();
+const labeled = (label, input, narrow) => h("label", { class: "field" + (narrow ? " narrow" : "") }, h("span", {}, label), input);
+const chip = (name, value, label, checked) => h("label", { class: "chip" }, h("input", { type: "checkbox", name, value, checked }), label);
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const copyButton = (text, label) => h("button", { type: "button", onclick: (e) => navigator.clipboard.writeText(text).then(() => (e.target.textContent = "Copied")) }, label);
+// TX pin picker, once the live device (firmware 6+) has said which pins it allows
+const pinControl = (d) => {
+  if (!d.info) return null;
+  const select = h("select", { onchange: (e) => {
+    const pin = +e.target.value;
+    api(`/api/devices/${d.id}/pin`, { method: "POST", body: { pin, unsafe: !d.info.pins.includes(pin) } }).catch((err) => notify(err.message));
+  } });
+  const expert = expertPins(select);
+  expert.fill(d.info);
+  return h("div", { class: "group" }, h("div", { class: "fields" }, labeled("TX pin", select, true),
+    h("p", { class: "dim grow" }, `${d.info.chip} · firmware ${d.info.fw}. Switches right away, no restart.`)), expert.el);
+};
+
+async function showLog(pre) {
+  const lines = await request(`/api/devices/${pre.dataset.deviceLog}/logs`).catch(() => null);
+  if (!lines) return;
+  const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;  // follow new lines unless scrolled up
+  pre.textContent = lines.length
+    ? lines.map((l) => `${new Date(l.at * 1000).toLocaleTimeString()}  ${l.line}`).join("\n")
+    : "Nothing yet. Devices on firmware 6 or newer send their log here while connected.";
+  if (stick) pre.scrollTop = pre.scrollHeight;
+}
+
+const deviceStatus = (d) => (d.online ? (d.latency_ms != null ? `online · ${d.latency_ms} ms` : "online") : "offline");
+let me, openSetup = null;  // device id whose setup panel should start open
+
+document.getElementById("logout").onclick = () => request("/api/auth/logout", { method: "POST" }).finally(() => location.replace("/login"));
+
+// In the Account tab, and before anything else for the rare account without one (see free_username)
+const usernameForm = (button) => h("form", { class: "card", onsubmit: act(async (e) => {
+    await api("/api/auth/username", { method: "POST", body: { username: field(e.target, "username") } });
+    me = null;
+  }) },
+  h("div", { class: "head" }, h("strong", {}, me.username ? "Username" : "Choose a username")),
+  h("p", { class: "dim" }, "This is the name other people see. Your email stays private. " + (me.username_locked_until
+    ? `You can change it again on ${when(me.username_locked_until)}.` : "You can change it once every 90 days.")),
+  h("div", { class: "fields" },
+    labeled("Username", h("input", { name: "username", required: true, minlength: 3, maxlength: 20, pattern: "[A-Za-z0-9_\\-]+",
+      title: "Letters, numbers, - or _", autocomplete: "off", placeholder: "Username", value: me.username ?? "", disabled: !!me.username_locked_until })),
+    h("button", { disabled: !!me.username_locked_until }, button)));
+
+let totpSetup = null, recoveryCodes = null;  // QR while turning two-factor on; codes until you say you saved them
+
+function totpCard() {
+  const passwordField = () => labeled("Your password", h("input", { name: "password", type: "password", required: true, autocomplete: "current-password" }));
+  const codeInput = (label) => labeled(label, h("input", { name: "code", required: true, maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" }));
+  const post = (path, f, ...names) => api(`/api/auth/totp/${path}`, { method: "POST",
+    body: Object.fromEntries(names.map((n) => [n, f.elements[n].value])) });
+  const card = (status, ...kids) => h("div", { class: "card" },
+    h("div", { class: "head" }, h("strong", {}, "Two-factor login"), h("span", { class: "meta" }, status)), ...kids);
+
+  if (recoveryCodes) return card("on",
+    h("p", { class: "dim" }, "Save these recovery codes somewhere safe. If you lose your phone, each one logs you in once. They won't be shown again."),
+    h("code", { style: "white-space: pre-line" }, recoveryCodes.join("\n")),
+    h("div", { class: "actions" }, copyButton(recoveryCodes.join("\n"), "Copy codes"),
+      h("button", { type: "button", onclick: () => { recoveryCodes = null; load(); } }, "I've saved them")));
+
+  if (me.totp) return card("on",
+    h("p", { class: "dim" }, "Logging in and resetting your password need a code from your authenticator app. API keys work without one."),
+    h("details", {}, h("summary", {}, "Turn off"),
+      h("form", { onsubmit: act(async (e) => { await post("disable", e.target, "password", "code"); me = null; }) },
+        h("div", { class: "fields" }, passwordField(), codeInput("Code or recovery code"), h("button", {}, "Turn off")))));
+
+  if (totpSetup) return card("off",
+    h("p", { class: "dim" }, "Scan this with an authenticator app, then enter the 6-digit code it shows. Can't scan? Type in the key instead."),
+    h("img", { src: totpSetup.qr, alt: "QR code for your authenticator app", width: 200, height: 200 }),
+    h("code", {}, totpSetup.secret.match(/.{4}/g).join(" ")),
+    h("form", { onsubmit: act(async (e) => {
+        recoveryCodes = (await post("enable", e.target, "code")).recovery_codes;
+        me = totpSetup = null;
+      }) },
+      h("div", { class: "fields" }, codeInput("Code"), h("button", {}, "Turn on"),
+        h("button", { type: "button", class: "quiet", onclick: () => { totpSetup = null; load(); } }, "Cancel"))));
+
+  return card("off",
+    h("p", { class: "dim" }, "Ask for a code from your phone when you log in, so a stolen password isn't enough."),
+    h("details", {}, h("summary", {}, "Set up"),
+      h("form", { onsubmit: act(async (e) => { totpSetup = await post("setup", e.target, "password"); }) },
+        h("div", { class: "fields" }, passwordField(), h("button", {}, "Continue")))));
+}
+
+function accountSection() {
+  return [
+    usernameForm("Save"),
+    totpCard(),
+    h("div", { class: "card" },
+      h("div", { class: "head" }, h("strong", {}, me.email)),
+      h("p", { class: "dim" }, "Only used to log in, confirm your account and reset your password."),
+      h("details", {}, h("summary", {}, "Delete account"),
+        h("form", { onsubmit: async (e) => {
+          e.preventDefault();
+          try { await api("/api/auth/delete-account", { method: "POST", body: { password: e.target.elements.password.value } }); location.replace("/login"); }
+          catch (err) { notify(err.message); }
+        } },
+          h("p", { class: "dim" }, "This deletes your account with all its devices, shockers, share links and API keys. It can't be undone."),
+          h("div", { class: "fields" },
+            labeled("Your password", h("input", { name: "password", type: "password", required: true, autocomplete: "current-password" })),
+            h("button", { class: "shock" }, "Delete account")))))];
+}
+
+const SCOPES = { read: "See devices and shockers", control: "Control shockers", manage: "Add and remove devices, shockers and share links" };
+let newKey = null;  // shown once, right after it's made
+
+async function apiSection(s, act) {
+  const keys = await api("/api/auth/keys");
+  const name = Object.fromEntries(s.shockers.map((x) => [x.id, x.name]));
+  const key = newKey ?? "YOUR_KEY", base = location.origin, id = s.shockers[0]?.id ?? 1;
+  const auth = `-H "Authorization: Bearer ${key}"`;
+  const examples = [
+    [`Vibrate shocker ${id} at 40% for 1.5 seconds`, `curl -X POST ${auth} "${base}/api/shockers/${id}/vibrate?intensity=40&duration_ms=1500"`],
+    ["Stop it", `curl -X POST ${auth} ${base}/api/shockers/${id}/stop`],
+    ["List your devices and shockers, with their IDs and online status", `curl ${auth} ${base}/api/state`],
+    ["The same command as JSON, if your tool prefers a body", `curl -X POST ${auth} -H "Content-Type: application/json" ${base}/api/control ` +
+      `-d '{"shocker_id": ${id}, "type": "vibrate", "intensity": 40, "duration_ms": 1500}'`],
+  ];
+  const limits = (k) => !k.scopes.includes("control") ? [] : [
+    k.shocker_ids ? k.shocker_ids.map((i) => name[i] ?? "deleted shocker").join(", ") : "all shockers",
+    k.types.map(cap).join(", "), `up to ${k.max_intensity}%`, `up to ${k.max_duration_ms / 1000} s`];
+  const shown = newKey;
+  newKey = null;
+
+  return [
+    shown ? h("div", { class: "card" },
+      h("div", { class: "head" }, h("strong", {}, "Your new key"), copyButton(shown, "Copy key")),
+      h("p", { class: "dim" }, "Copy it now. It won't be shown again, and the examples below use it until you switch tabs."),
+      h("code", {}, shown)) : null,
+
+    keys.length ? h("div", { class: "card table" }, keys.map((k) => h("div", { class: "row" },
+      h("strong", { class: "grow" }, k.name),
+      h("span", { class: "meta" }, [k.scopes.join(" + "), ...limits(k),
+        k.last_used_at ? `used ${when(k.last_used_at)}` : "never used"].join(" · ")),
+      confirmButton("Delete", "Delete key?", () => api(`/api/auth/keys/${k.id}`, { method: "DELETE" })))))
+      : h("p", { class: "dim" }, "API keys let scripts, home automation and other apps control your shockers. Give each one its own key with only the permissions it needs."),
+
+    adder("New API key", h("form", { class: "card", onsubmit: act(async (e) => {
+        const f = e.target, checked = (n) => [...f.querySelectorAll(`[name=${n}]:checked`)].map((c) => c.value);
+        const ids = checked("shocker").map(Number);
+        newKey = (await api("/api/auth/keys", { method: "POST", body: {
+          name: field(f, "name"), scopes: checked("scope"), types: checked("type"),
+          shocker_ids: ids.length === s.shockers.length ? null : ids,  // all ticked = also future shockers
+          max_intensity: +field(f, "max_i"), max_duration_ms: Math.round(field(f, "max_d") * 1000) } })).key;
+      }) },
+      h("div", { class: "fields" }, labeled("Name", h("input", { name: "name", required: true, maxlength: 64, placeholder: "Name" }))),
+      h("div", { class: "group" }, h("span", {}, "Permissions"),
+        h("div", { class: "chips" }, Object.entries(SCOPES).map(([v, label]) => chip("scope", v, label, v !== "manage")))),
+      h("div", { class: "group" }, h("span", {}, "Control limits"),
+        h("div", { class: "chips" }, s.shockers.map((x) => chip("shocker", x.id, x.name, true))),
+        h("div", { class: "chips" }, ["shock", "vibrate", "beep"].map((t) => chip("type", t, cap(t), true))),
+        h("div", { class: "fields" },
+          labeled("Max intensity %", h("input", { name: "max_i", type: "number", min: 0, max: 100, value: 100, required: true }), true),
+          labeled("Max seconds", h("input", { name: "max_d", type: "number", min: 0.3, max: 30, step: 0.1, value: 30, required: true }), true)),
+        h("p", { class: "dim" }, "Stop is always allowed. With every shocker ticked, the key also covers shockers you add later.")),
+      h("div", { class: "actions" }, h("button", {}, "Create key")))),
+
+    h("div", { class: "card" },
+      h("div", { class: "head" }, h("strong", {}, "How to use it"),
+        h("a", { href: "/api/docs", target: "_blank" }, "Full reference and try it live")),
+      h("p", { class: "dim" }, "Send the key in an Authorization header. Intensity is 0–100, duration_ms is 300–30000, " +
+        "and the type is shock, vibrate, beep or stop. A new command replaces whatever the shocker is doing."),
+      examples.map(([what, cmd]) => h("div", { class: "group" },
+        h("span", {}, what), h("code", {}, cmd), h("div", {}, copyButton(cmd, "Copy")))),
+      s.shockers.length ? h("div", { class: "group" }, h("span", {}, "Your shocker IDs"),
+        h("p", { class: "meta" }, s.shockers.map((x) => `${x.name} = ${x.id}`).join(" · "))) : null,
+      h("div", { class: "group" }, h("span", {}, "Live: one WebSocket for sending commands and seeing everything that happens, as it happens"),
+        h("code", {}, `uvx websocat -H "Authorization: Bearer ${key}" ${base.replace(/^http/, "ws")}/ws/api`),
+        h("p", { class: "dim" }, `Send the same JSON as /api/control (add an "id" to match replies). With read permission you also get ` +
+          `{"event": "command", ...} for every command from any source, share-link nicknames included, and {"event": "device", ...} ` +
+          `when an ESP32 connects or drops.`)),
+      h("p", { class: "dim" }, "Errors: 401 bad key · 403 not allowed by the key's permissions or limits · " +
+        "404 no such shocker · 422 a value out of range · 503 the ESP32 is offline")),
+  ];
+}
+
+let newInvite = null;  // shown once, right after it's made
+
+async function adminSection() {
+  const [users, invites] = await Promise.all([api("/api/admin/users"), api("/api/admin/invites")]);
+  const shown = newInvite;
+  newInvite = null;
+  return [
+    shown ? h("div", { class: "card" },
+      h("div", { class: "head" }, h("strong", {}, "Invite link"), copyButton(shown.url, "Copy link")),
+      h("p", { class: "dim" }, (shown.email ? `We emailed this to ${shown.email}. If it doesn't arrive, send it yourself. ` : "Send this to the person you're inviting. ") +
+        "It works for one account, for 7 days, and won't be shown again."),
+      h("code", {}, shown.url)) : null,
+    h("div", { class: "card table" }, users.map((u) => h("div", { class: "row" },
+      h("span", { class: "dot" + (u.disabled ? "" : u.confirmed ? " on" : "") }),
+      h("span", { class: "grow" }, u.username ? `${u.username} · ${u.email}` : u.email),
+      h("span", { class: "meta" }, `${u.disabled ? "disabled" : u.confirmed ? "active" : "unconfirmed"} · ${plural(u.devices, "device")} · joined ${when(u.created_at)}`),
+      u.email === me.email ? null : [
+        h("button", { class: "quiet", onclick: act(() => api(`/api/admin/users/${u.id}`, { method: "POST", body: { disabled: !u.disabled } })) },
+          u.disabled ? "Enable" : "Disable"),
+        confirmButton("Delete", "Delete user and all their data?", () => api(`/api/admin/users/${u.id}`, { method: "DELETE" }), "quiet danger")]))),
+    invites.length ? h("div", { class: "card table" }, invites.map((i) => h("div", { class: "row" },
+      h("span", { class: "grow" }, i.sent_to ? `Invite sent to ${i.sent_to}` : "Invite link"),
+      h("span", { class: "meta" }, `not used yet · expires ${when(i.expires_at)}`),
+      confirmButton("Cancel", "Cancel invite?", () => api(`/api/admin/invites/${i.id}`, { method: "DELETE" }))))) : null,
+    adder("Invite someone", h("form", { class: "card", onsubmit: act(async (e) => {
+        const email = field(e.target, "email");
+        newInvite = { email, ...await api("/api/admin/invite", { method: "POST", body: { email } }) };
+      }) },
+      h("div", { class: "fields" },
+        labeled("Email the link to", h("input", { name: "email", type: "email", maxlength: 254, placeholder: "Optional" })),
+        h("button", {}, "Create invite")),
+      h("p", { class: "dim" }, "Makes a link to the sign-up page that works even when sign-ups are closed. They fill in their own details, and can use a different email.")))];
+}
+
+// A dashed "+ label" button that unfolds into the form; stays open after an error so input isn't lost
+const adder = (label, form) => h("details", { class: "adder" }, h("summary", {}, "+ " + label), form);
+
+let editShare = null, state;  // token of the share link being edited; the last /api/state
+// Run an action, then re-render; failures show as an alert and leave the form as typed
+const act = (fn) => async (e) => {
+  e?.preventDefault?.();
+  const btn = e?.submitter;  // off while a form is sending, so a double click can't send it twice
+  if (btn) btn.disabled = true;
+  try { await fn(e); await load(); } catch (err) { notify(err.message); }
+  if (btn) btn.disabled = false;
+};
+
+// Errors appear in a notice at the bottom instead of alert()
+const toast = h("div", { class: "toast", role: "alert" });
+document.body.append(toast);
+let toastTimer;
+function notify(message) {
+  toast.textContent = message;
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 5000);
+}
+
+// Destructive buttons confirm on themselves: the first click arms it for 4 s, the second does it
+function confirmButton(label, ask, fn, cls = "quiet") {
+  const b = h("button", { type: "button", class: cls, onclick: (e) => {
+    if (b.classList.contains("armed")) return act(fn)(e);
+    b.classList.add("armed");
+    b.textContent = ask;
+    setTimeout(() => { b.classList.remove("armed"); b.textContent = label; }, 4000);
+  } }, label);
+  return b;
+}
+
+// Create (no sh) or edit a share link. Editing keeps the URL; expiry is re-entered as hours from now.
+function shareForm(sh, s = state) {
+  const left = sh?.expires_at ? Math.max(0, Math.ceil((sh.expires_at - Date.now() / 1000) / 360) / 10) : "";
+  const done = act(async (e) => {
+    const f = e.target, checked = (n) => [...f.querySelectorAll(`[name=${n}]:checked`)].map((c) => c.value);
+    const body = { name: field(f, "name"), shocker_ids: checked("shocker").map(Number), types: checked("type"),
+      max_intensity: +field(f, "max_i"), max_duration_ms: Math.round(field(f, "max_d") * 1000),
+      expires_hours: +field(f, "exp") || null, cooldown_s: +field(f, "cool") };
+    await (sh ? api(`/api/shares/${sh.token}`, { method: "PUT", body }) : api("/api/shares", { method: "POST", body }));
+    editShare = null;
+  });
+  return h("form", { class: "card", onsubmit: done },
+    sh ? h("div", { class: "head" }, h("strong", {}, `Edit ${sh.name}`)) : null,
+    h("div", { class: "fields" },
+      labeled("Name", h("input", { name: "name", required: true, maxlength: 64, placeholder: "Name", value: sh?.name ?? "" })),
+      labeled("Max intensity %", h("input", { name: "max_i", type: "number", min: 0, max: 100, value: sh?.max_intensity ?? 30, required: true }), true),
+      labeled("Max seconds", h("input", { name: "max_d", type: "number", min: 0.3, max: 30, step: 0.1, value: sh ? sh.max_duration_ms / 1000 : 2, required: true }), true),
+      labeled("Cooldown seconds", h("input", { name: "cool", type: "number", min: 0, max: 86400, placeholder: "None", value: sh?.cooldown_s || "",
+        title: "Wait after each action ends before the link can be used again" }), true),
+      labeled("Expires in hours", h("input", { name: "exp", type: "number", min: 0, step: "any", placeholder: "Never", value: left }), true)),
+    h("div", { class: "group" }, h("span", {}, "Shockers"),
+      h("div", { class: "chips" }, s.shockers.map((x) => chip("shocker", x.id, x.name, sh ? sh.shocker_ids.includes(x.id) : true)))),
+    h("div", { class: "group" }, h("span", {}, "Allowed"),
+      h("div", { class: "chips" }, ["shock", "vibrate", "beep"].map((t) => chip("type", t, cap(t), sh ? sh.types.includes(t) : t !== "shock")))),
+    h("div", { class: "actions" }, h("button", {}, sh ? "Save" : "Create link"),
+      sh ? h("button", { type: "button", class: "quiet", onclick: () => { editShare = null; load(); } }, "Cancel") : null));
+}
+
+let logFilter = "";  // "" = everything, "web", "api", or "share:<link name>"
+
+async function logSection(s) {
+  const entries = await api("/api/logs?limit=500");
+  const source = (e) => e.via === "share" ? `share:${e.label}` : e.via;
+  const shareNames = [...new Set([...s.shares.map((x) => x.name), ...entries.filter((e) => e.via === "share").map((e) => e.label)])];
+  const shown = entries.filter((e) => !logFilter || source(e) === logFilter);
+  const via = (e) => e.via === "web" ? "Website" : e.via === "api" ? `API key "${e.label}"` : `Share link "${e.label}"`;
+  const what = (e) => e.type === "stop" ? "Stop" : `${cap(e.type)} ${e.type === "beep" ? "" : e.intensity + "% · "}${(e.duration_ms / 1000).toFixed(1)} s`;
+  const filter = h("select", { "aria-label": "Show", onchange: (e) => { logFilter = e.target.value; load(); } },
+    h("option", { value: "" }, "Everything"), h("option", { value: "web" }, "Website"), h("option", { value: "api" }, "API keys"),
+    shareNames.map((n) => h("option", { value: `share:${n}` }, `Share link "${n}"`)));
+  filter.value = logFilter;
+  return [
+    h("div", { class: "fields" }, h("label", { class: "field", style: "flex: 0 1 280px" }, h("span", {}, "Show"), filter),
+      h("p", { class: "dim grow" }, "Newest first · keeps the latest 1000, up to 30 days")),
+    shown.length ? h("div", { class: "card table" }, shown.map((e) => h("div", { class: "row" },
+      h("span", { class: "meta", title: new Date(e.at * 1000).toLocaleString() }, when(e.at)),
+      h("strong", { class: e.type === "shock" ? "logged shock" : "logged" }, what(e)),
+      h("span", { class: "grow" }, e.shocker),
+      h("span", { class: "meta" }, e.who ? `${via(e)} · ${e.who}` : via(e)))))
+    : h("p", { class: "dim" }, logFilter ? "Nothing from this source yet." : "Nothing sent yet."),
+  ];
+}
+
+async function load() {
+  me ??= await api("/api/auth/me");
+  if (!me.username) return app.replaceChildren(usernameForm("Continue"));
+  const s = state = await api("/api/state");
+  const device = Object.fromEntries(s.devices.map((d) => [d.id, d]));
+  const shockerName = Object.fromEntries(s.shockers.map((x) => [x.id, x.name]));
+  const all = { types: ["shock", "vibrate", "beep"], max_intensity: 100, max_duration_ms: 30000 };
+  const del = (label, ask, path) => confirmButton(label, ask, () => api(path, { method: "DELETE" }));
+
+  const tabs = {
+    shockers: ["Shockers", () => [
+      s.shockers.length ? null : h("p", { class: "dim" }, s.devices.length
+        ? "No shockers yet. Add one below."
+        : h("span", {}, "Start by adding an ESP32 under ", h("a", { href: "#devices" }, "Devices"), ".")),
+      h("div", { class: "grid" },
+        s.shockers.map((x) => controlCard({ ...x, online: device[x.device_id]?.online }, all,
+          (body) => api("/api/control", { method: "POST", body }),
+          [h("span", { class: "meta", title: `RF ID ${x.rf_id}` }, device[x.device_id]?.name),
+           del("Delete", "Delete shocker?", `/api/shockers/${x.id}`)]))),
+      s.devices.length ? adder("Add shocker", h("form", { class: "card", onsubmit: act((e) => api("/api/shockers", { method: "POST", body: {
+          device_id: +field(e.target, "device"), name: field(e.target, "name"),
+          rf_id: field(e.target, "rf") === "" ? null : +field(e.target, "rf") } })) },
+        h("div", { class: "fields" },
+          labeled("Name", h("input", { name: "name", required: true, placeholder: "Name" })),
+          labeled("Device", h("select", { name: "device" }, s.devices.map((d) => h("option", { value: d.id }, d.name)))),
+          labeled("RF ID", h("input", { name: "rf", type: "number", min: 0, max: 65535, placeholder: "Random" }), true)),
+        h("p", { class: "dim" }, "To pair, hold the shocker's power button until it beeps, then press Beep on its card"),
+        h("div", { class: "actions" }, h("button", {}, "Add shocker")))) : null]],
+
+    shares: ["Share links", () => [
+      s.shares.length ? null : h("p", { class: "dim" }, "Share links let someone else control chosen shockers, within limits you set."),
+      h("div", { class: "stack" }, s.shares.map((sh) => {
+        if (editShare === sh.token) return shareForm(sh);
+        const url = `${location.origin}/s/${sh.token}`;
+        const limits = [sh.shocker_ids.map((i) => shockerName[i] ?? "deleted shocker").join(", "),
+          sh.types.map(cap).join(", "), `up to ${sh.max_intensity}%`, `up to ${(sh.max_duration_ms / 1000).toFixed(1)} s`,
+          sh.cooldown_s ? `${sh.cooldown_s} s cooldown` : null,
+          sh.expires_at ? `${sh.expires_at < Date.now() / 1000 ? "expired" : "expires"} ${when(sh.expires_at)}` : "no expiry"].filter(Boolean);
+        return h("div", { class: "card" },
+          h("div", { class: "head" }, h("strong", {}, sh.name),
+            copyButton(url, "Copy link"),
+            h("a", { class: "quiet-link", href: "#logs", onclick: () => (logFilter = `share:${sh.name}`) }, "Log"),
+            h("button", { class: "quiet", onclick: () => { editShare = sh.token; load(); } }, "Edit"),
+            h("button", { class: "quiet", "aria-pressed": String(!!sh.disabled), onclick: act(() => api(`/api/shares/${sh.token}`, { method: "POST", body: { disabled: !sh.disabled } })) },
+              "Pause"),
+            del("Revoke", "Revoke link?", `/api/shares/${sh.token}`)),
+          h("p", { class: "dim" }, limits.join(" · ")));
+      })),
+      s.shockers.length ? adder("New share link", shareForm()) : null]],
+
+    logs: ["Log", () => logSection(s)],
+
+    devices: ["Devices", () => [
+      h("div", { class: "stack" }, s.devices.map((d) => h("div", { class: "card" },
+        h("div", { class: "head" },
+          h("span", { class: "dot" + (d.online ? " on" : ""), "data-device": d.id }),
+          h("strong", {}, d.name),
+          h("span", { class: "meta", "data-device-status": d.id }, deviceStatus(d)),
+          del("Delete", "Delete with its shockers?", `/api/devices/${d.id}`)),
+        h("div", { "data-device-pin": d.id, "data-sig": JSON.stringify(d.info) }, pinControl(d)),
+        h("details", { ontoggle: (e) => e.target.open && showLog(e.target.querySelector("pre")) },
+          h("summary", {}, "Log"), h("pre", { class: "log", "data-device-log": d.id }, "Loading")),
+        h("details", { open: openSetup === d.id || (!d.online && s.devices.length === 1 && !s.shockers.length) },
+          h("summary", {}, d.online ? "Set up again over USB" : "Set up over USB"),
+          setupPanel(d, s.firmware, () => { openSetup = null; load(); })),
+        h("details", { id: `hotspot-${d.id}` }, h("summary", {}, "Set up over Wi-Fi hotspot"),
+          hotspotPanel(d))))),
+      adder("Add device", h("form", { class: "card", onsubmit: act(async (e) => {
+          openSetup = (await api("/api/devices", { method: "POST", body: { name: field(e.target, "name") } })).id;
+        }) },
+        h("div", { class: "fields" },
+          labeled("Name", h("input", { name: "name", required: true, placeholder: "Name", maxlength: 64 })),
+          h("button", {}, "Add device"))))]],
+
+    api: ["API", () => apiSection(s, act)],
+    account: ["Account", accountSection],
+    ...(me.is_admin ? { users: ["Users", adminSection] } : {}),
+  };
+
+  const fallback = s.devices.length ? "shockers" : "devices";
+  const current = tabs[location.hash.slice(1)] ? location.hash.slice(1) : fallback;
+  document.getElementById("tabs").replaceChildren(...Object.entries(tabs).map(([id, [label]]) =>
+    h("a", { href: "#" + id, "aria-current": id === current ? "page" : null }, label)));
+  app.replaceChildren(...nodes([await tabs[current][1]()]));
+}
+
+// Keep online dots and latency current without re-rendering (which would wipe open forms and pairing codes)
+setInterval(async () => {
+  if (document.hidden) return;
+  const s = await request("/api/state").catch(() => null);
+  for (const d of s?.devices ?? []) {
+    document.querySelectorAll(`.dot[data-device="${d.id}"]`).forEach((dot) => {
+      dot.classList.toggle("on", d.online);
+      if (dot.title) dot.title = d.online ? "Device online" : "Device offline";
+    });
+    document.querySelectorAll(`[data-device-status="${d.id}"]`).forEach((el) => (el.textContent = deviceStatus(d)));
+    document.querySelectorAll(`[data-device-pin="${d.id}"]`).forEach((el) => {
+      const sig = JSON.stringify(d.info);
+      if (el.dataset.sig === sig) return;  // unchanged: leave the select alone
+      el.dataset.sig = sig;
+      el.replaceChildren(...nodes([pinControl(d)]));
+    });
+  }
+  document.querySelectorAll("details[open] pre[data-device-log]").forEach(showLog);
+}, 5000);
+
+addEventListener("hashchange", () => load().catch(() => {}));
+load().catch(() => {});
+</script>
+</body>
+</html>

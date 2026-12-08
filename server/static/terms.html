@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terms and privacy · Shocky</title>
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/ui.css">
+<script src="/static/ui.js"></script>
+</head>
+<body>
+<main class="legal">
+  <a class="wordmark" href="/"><img src="/static/logo.svg" alt="">Shocky</a>
+
+  <section class="card">
+    <h1>Terms</h1>
+    <ul>
+      <li>You must be 18 or over, and so must anyone you use this with.</li>
+      <li>Only send commands to someone who has agreed to it. They can change their mind at any time, and then you stop.</li>
+      <li>Don't use it on anyone with a heart condition, a pacemaker or other implanted device, or epilepsy, or who is pregnant.</li>
+      <li>Never put a shocker on the neck, head or chest, and don't use one while driving, in water, or anywhere a jolt could cause an injury.</li>
+      <li>Commands can arrive late, fail or not stop when asked. Always be able to take the shocker off yourself.</li>
+      <li>Anyone with one of your share links can use it, up to the limits you set. Pause or revoke a link to stop that.</li>
+      <li>You use this at your own risk. It's provided as is, with no guarantee that it works or is safe. As far as the law allows, whoever runs this server isn't liable for injury, loss or damage.</li>
+      <li>Accounts that break these terms can be disabled or deleted.</li>
+    </ul>
+  </section>
+
+  <section class="card" id="privacy">
+    <h1>Privacy</h1>
+    <p>We only use your information to run this service. We don't sell it, and there are no ads or trackers.</p>
+    <h2>What we keep</h2>
+    <ul>
+      <li><strong>Account:</strong> your username, email, a scrambled (hashed) password and the date you joined, plus your two-factor key if you turn that on. Your email is only used to log in, confirm your account and reset your password, and other users never see it. If someone has us email you an invite, we keep that address until the invite is used, cancelled or expired.</li>
+      <li><strong>Setup:</strong> your devices, shockers, share links and API keys. Your Wi-Fi password stays on your device.</li>
+      <li><strong>Command log:</strong> what was sent to your shockers, when and by whom. The newest 1,000 entries, for up to 30 days.</li>
+      <li><strong>Device log:</strong> the last 200 messages from each device, which can include your Wi-Fi name and local IP address. Kept in memory until the server restarts.</li>
+      <li><strong>Share links:</strong> if you use someone's link, they see your nickname, or your username if you're logged in, next to what you sent.</li>
+      <li><strong>In your browser:</strong> a login cookie that lasts 30 days, and your nickname on share pages.</li>
+      <li><strong>Technical logs:</strong> errors, and possibly IP addresses and visited pages in the web server's logs, to fix problems and stop abuse.</li>
+    </ul>
+    <h2>Who else is involved</h2>
+    <ul>
+      <li>Whoever runs this server can see your username, email, join date and number of devices, and has access to its database.</li>
+      <li>Cloudflare may check that you're not a bot (<a href="https://www.cloudflare.com/turnstile-privacy-policy/">their privacy policy</a>).</li>
+      <li>The flashing tool loads from unpkg.com, which sees your IP address.</li>
+      <li>An email provider delivers our emails.</li>
+      <li>These companies may handle information in other countries.</li>
+    </ul>
+    <h2>Seeing, fixing and deleting it</h2>
+    <p>You can ask for a copy of your information or have it corrected. Delete your account in the Account tab and your data goes right away, and your username is removed from other people's logs. Backups can keep a copy for longer. You can also complain to your local privacy regulator.</p>
+    <p>An email address and a username are needed to have an account. Everything else is up to you.</p>
+    <h2>Contact</h2>
+    <p id="contact">The person who runs this server or invited you</p>
+  </section>
+</main>
+<script>
+request("/api/auth/config").then((c) => { if (c.contact) document.getElementById("contact").textContent = c.contact; });
+</script>
+</body>
+</html>
