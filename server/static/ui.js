@@ -96,12 +96,20 @@ function controlCard(shocker, limits, send, extra) {
     ticker = setInterval(tick, 100);
   };
 
+  let presses = 0, last;
   const go = async (type) => {
+    const press = ++presses;
+    last = type;
     idle();  // a new command (or Stop) replaces the running one, same as on the ESP32
     status.textContent = "Sending";
     try {
       const duration_ms = Math.round(duration.value * 1000);
-      await send({ shocker_id: shocker.id, type, intensity: intensity.value, duration_ms });
+      const command = { shocker_id: shocker.id, type, intensity: intensity.value, duration_ms };
+      await send(command);
+      if (press !== presses) {  // something else was pressed meanwhile. A Stop may have overtaken this, so stop again
+        if (type !== "stop" && last === "stop") await send({ ...command, type: "stop" });
+        return;
+      }
       if (type === "stop") status.textContent = "Stopped";
       else activate(type, duration_ms);
     } catch (e) {

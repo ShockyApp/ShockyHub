@@ -44,7 +44,7 @@ function form(title, fields, button, submit, footer) {
 }
 
 const field = (label, props) => h("label", { class: "field" }, h("span", {}, label), h("input", { required: true, ...props }));
-// Two-factor code, hidden until the server asks for it. submit() resolves to true once the server is happy.
+// Two-factor code when resetting a password, hidden until the server asks for it. submit() resolves to true once the server is happy.
 function codeField() {
   const el = field("Code", { name: "code", required: false, maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" });
   const input = el.querySelector("input");
@@ -57,6 +57,23 @@ function codeField() {
     input.focus();
     status.textContent = "Enter the code from your authenticator app, or a recovery code";
   } };
+}
+// After logging in: back to the share link that asked for it (see share.html), else the dashboard
+function enter() {
+  const next = sessionStorage.getItem("next") || "/";
+  sessionStorage.removeItem("next");
+  location.replace(next);
+}
+// Second step of logging in with two-factor on
+function askCode(token) {
+  app.replaceChildren(form("Two-factor login", [
+      h("p", { class: "dim" }, "Enter the code from your authenticator app, or a recovery code."),
+      field("Code", { name: "code", maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" })],
+    "Continue", async (f) => {
+      await post("/api/auth/login/code", { token, code: f.code.value });
+      enter();
+    }, [a("/login", "Back to log in")]));
+  app.querySelector("input").focus();
 }
 const post = (path, body) => request(path, { method: "POST", body });
 const done = (title, text) => app.replaceChildren(h("h1", {}, title), h("p", { class: "dim" }, text));
@@ -71,15 +88,15 @@ const a = (href, text) => h("a", { href }, text);
   const signupLink = cfg.registration_open ? a("/register", "Create an account") : null;
 
   if (mode === "login") {
-    if (await request("/api/auth/me").then(() => true, () => false)) return location.replace("/");
+    if (await request("/api/auth/me").then(() => true, () => false)) return enter();
     app.replaceChildren(form("Log in", [
         field("Email", { name: "email", type: "email", autocomplete: "email", autofocus: true }),
-        field("Password", { name: "password", type: "password", autocomplete: "current-password" }), code.el, cap.box],
-      "Log in", async (f, status) => {
-        let ok;
-        try { ok = await code.submit("/api/auth/login", { email: f.email.value, password: f.password.value, turnstile: cap.value() }, status); }
-        finally { cap.reset(); }
-        if (ok) location.replace("/");
+        field("Password", { name: "password", type: "password", autocomplete: "current-password" }), cap.box],
+      "Log in", async (f) => {
+        let r;
+        try { r = await post("/api/auth/login", { email: f.email.value, password: f.password.value, turnstile: cap.value() }); }
+        catch (err) { cap.reset(); throw err; }
+        if (r.totp) askCode(r.totp); else enter();
       }, [a("/forgot", "Forgot password"), signupLink, a("/terms", "Terms and privacy")]));
   } else if (mode === "register") {
     if (!cfg.registration_open && !token) return done("Sign-ups are closed", "Ask the person running this server for an invite");

@@ -29,8 +29,11 @@ SMTP_FROM = os.environ.get("SMTP_FROM", "Shocky <noreply@localhost>")
 MAX_DURATION_MS = 30_000
 # Per-account caps so one account can't fill the database
 MAX_DEVICES, MAX_SHOCKERS, MAX_SHARES, MAX_KEYS = 10, 30, 50, 20
-MAX_COMMANDS = 100, 10  # commands per seconds, for each account and each share link; stop doesn't count
+MAX_COMMANDS = 100, 10  # commands per seconds, for each account; stop doesn't count
+MAX_SHARE_COMMANDS = (10, 10), (100, 600)  # the same for each share link, all its visitors together; both must allow it
 MAX_LISTENERS = 20  # live API connections receiving events, per account
-MAX_LOGS = 1000  # newest log entries kept per account
+MAX_LOGS = 1000  # newest log entries kept per source (website, each key, each link), so one can't push out the others
+MAX_LOGS_TOTAL = 10_000  # and per account, checked hourly
 USERNAME_DAYS = 90  # between username changes; the first choice doesn't count
-LOG_DAYS = 30  # and none older than this; terms.html states both numbers
+UNCONFIRMED_DAYS = 7  # then a sign-up that never confirmed its email is deleted
+LOG_DAYS = 30  # and none older than this; terms.html states these numbers

@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import inspect
 import os
@@ -36,14 +37,14 @@ def link_token(purpose: str, to: str) -> str:
 
 def make_key(c: TestClient, **kw) -> str:
     """API key for whoever is logged in; full access unless kw narrows it."""
-    r = c.post("/api/auth/keys", json={"name": "test", "scopes": ["read", "control", "manage"], **kw})
+    r = c.post("/api/auth/keys", json={"name": "test", "scopes": ["read", "control"], **kw})
     assert r.status_code == 200, r.text
     return r.json()["key"]
 
 
 def details(email: str, **kw) -> dict:
     """Sign-up form, with a username made from the email."""
-    return {"email": email, "password": PW, "username": re.sub(r"[^A-Za-z0-9]", "-", email)[:20], **kw}
+    return {"email": email, "password": PW, "username": re.sub(r"[^A-Za-z0-9]", "-", email.lower().replace("admin", "boss"))[:20], **kw}
 
 
 def signup(c: TestClient, email: str) -> str:
@@ -66,13 +67,15 @@ def test_accounts_and_isolation():
         # register, can't log in before confirming (and that resends the link), confirm logs you in
         assert c.post("/api/auth/register", json=details("Admin@Example.com")).status_code == 200
         r = c.post("/api/auth/login", json={"email": "admin@example.com", "password": PW})
-        assert r.status_code == 403 and "Confirm" in r.json()["detail"]
+        # same answer as for a wrong password: else signing up with someone's email would show if they have an account
+        assert (r.status_code, r.json()) == (401, c.post("/api/auth/login", json={"email": "admin@example.com", "password": "x"}).json())
+        assert len(sent) == 2
         token = link_token("confirm", "admin@example.com")
         # someone else's sign-up with your email: the link alone can't confirm it, and a wrong try doesn't burn it
         assert c.post("/api/auth/confirm", json={"token": token, "password": "not the sign-up password"}).status_code == 403
         assert c.post("/api/auth/confirm", json={"token": token, "password": PW}).status_code == 200
         assert c.post("/api/auth/confirm", json={"token": token, "password": PW}).status_code == 400  # single use
-        assert c.get("/api/auth/me").json() == {"username": "Admin-Example-com", "email": "admin@example.com", "is_admin": True, "key": None,
+        assert c.get("/api/auth/me").json() == {"username": "boss-example-com", "email": "admin@example.com", "is_admin": True, "key": None,
                                                  "username_locked_until": None, "totp": False}
         key_a = make_key(c)
 
@@ -101,6 +104,9 @@ def test_accounts_and_isolation():
         key_b = signup(c, "b@example.com")
         A, B = bearer(key_a), bearer(key_b)
 
+        owner = TestClient(app)  # A's browser; c is B's
+        owner.post("/api/auth/login", json={"email": "admin@example.com", "password": PW})
+
         # A sets up a device + shocker
         dev = c.post("/api/devices", json={"name": "esp"}, headers=A).json()["id"]
         c.post("/api/shockers", json={"device_id": dev, "name": "collar", "rf_id": 4242}, headers=A)
@@ -111,8 +117,8 @@ def test_accounts_and_isolation():
         assert c.post("/api/control", json={"shocker_id": sa, "type": "beep"}, headers=B).status_code == 404
         assert c.post("/api/devices/%d/token" % dev, headers=B).status_code == 404
         assert c.post("/api/shockers", json={"device_id": dev, "name": "x"}, headers=B).status_code == 404
-        assert c.post("/api/shares", headers=B, json={"name": "x", "shocker_ids": [sa], "types": ["beep"],
-                                                      "max_intensity": 10, "max_duration_ms": 1000}).status_code == 404
+        assert c.post("/api/shares", json={"name": "x", "shocker_ids": [sa], "types": ["beep"],
+                                           "max_intensity": 10, "max_duration_ms": 1000}).status_code == 404
         c.delete(f"/api/shockers/{sa}", headers=B)
         c.delete(f"/api/devices/{dev}", headers=B)
         assert len(c.get("/api/state", headers=A).json()["shockers"]) == 1
@@ -137,7 +143,7 @@ def test_accounts_and_isolation():
         shock = {"shocker_id": sa, "type": "shock", "intensity": 50, "duration_ms": 1000}
         assert c.post("/api/control", json=shock, headers=A).status_code == 503  # offline
         assert c.post("/api/control", json={**shock, "intensity": 101}, headers=A).status_code == 422
-        share = c.post("/api/shares", headers=A, json={
+        share = owner.post("/api/shares", json={
             "name": "friend", "shocker_ids": [sa], "types": ["vibrate", "beep"],
             "max_intensity": 30, "max_duration_ms": 2000}).json()["token"]
         assert c.get(f"/api/s/{share}").json()["shockers"] == [{"id": sa, "name": "collar", "online": False}]
@@ -182,24 +188,24 @@ def test_accounts_and_isolation():
 
             # editing keeps the URL and the new limits apply at once; other users can't edit it
             edit = {"name": "friend", "shocker_ids": [sa], "types": ["vibrate", "beep"], "max_intensity": 10, "max_duration_ms": 2000}
-            assert c.put(f"/api/shares/{share}", json=edit, headers=B).status_code == 404
-            assert c.put(f"/api/shares/{share}", json={**edit, "shocker_ids": [999]}, headers=A).status_code == 404
-            assert c.put(f"/api/shares/{share}", json=edit, headers=A).status_code == 200
+            assert c.put(f"/api/shares/{share}", json=edit).status_code == 404
+            assert owner.put(f"/api/shares/{share}", json={**edit, "shocker_ids": [999]}).status_code == 404
+            assert owner.put(f"/api/shares/{share}", json=edit).status_code == 200
             assert c.get(f"/api/s/{share}").json()["max_intensity"] == 10
             assert c.post(url, json=vib).status_code == 403
-            assert c.put(f"/api/shares/{share}", json={**edit, "max_intensity": 30}, headers=A).status_code == 200
+            assert owner.put(f"/api/shares/{share}", json={**edit, "max_intensity": 30}).status_code == 200
             assert c.post(url, json={"shocker_id": sa, "type": "stop"}).status_code == 200
             assert ws.receive_json() == {"rf_id": 4242, "type": 2, "intensity": 0, "duration_ms": 300}
 
             # paused: nothing but stop works, and an edit does not unpause it; only the owner can switch it
-            switch = lambda off, who: c.post(f"/api/shares/{share}", json={"disabled": off}, headers=who).status_code  # noqa: E731
-            assert [switch(True, B), switch(True, A)] == [404, 200]
+            switch = lambda off, who: who.post(f"/api/shares/{share}", json={"disabled": off}).status_code  # noqa: E731
+            assert [switch(True, c), switch(True, owner)] == [404, 200]
             cool = {**edit, "max_intensity": 30, "cooldown_s": 60}
-            assert c.put(f"/api/shares/{share}", json=cool, headers=A).status_code == 200
+            assert owner.put(f"/api/shares/{share}", json=cool).status_code == 200
             assert [c.get(f"/api/s/{share}").status_code, c.post(url, json=vib).status_code] == [403, 403]
             assert c.post(url, json={"shocker_id": sa, "type": "stop"}).status_code == 200
             ws.receive_json()
-            assert switch(False, A) == 200
+            assert switch(False, owner) == 200
 
             # cooldown: counts from the end of the action, stop is exempt, a send that fails doesn't start it
             db.execute("UPDATE shares SET busy_until = 0")
@@ -215,13 +221,13 @@ def test_accounts_and_isolation():
             db.execute("UPDATE shares SET busy_until = ?", (time.time() - 61,))
             assert c.post(url, json=vib).status_code == 200
             ws.receive_json()
-            assert c.put(f"/api/shares/{share}", json={**cool, "cooldown_s": 0}, headers=A).status_code == 200
+            assert owner.put(f"/api/shares/{share}", json={**cool, "cooldown_s": 0}).status_code == 200
             db.execute("DELETE FROM logs WHERE id > (SELECT MIN(id) + 2 FROM logs)")  # the log check below expects only what came before
 
             # log: an anonymous visitor is named by their nickname; a logged-in one (c is B here) by their
             # username, whatever nickname they send. Only A, the owner, sees it.
             anon = TestClient(app)
-            assert anon.post(url, json={**vib, "nickname": " @Robin "}).status_code == 200
+            assert anon.post(url, json={**vib, "nickname": "\u200b@Robin\uff20 "}).status_code == 200
             ws.receive_json()
             assert c.post(url, json={**vib, "nickname": "fake"}).status_code == 200
             ws.receive_json()
@@ -232,7 +238,7 @@ def test_accounts_and_isolation():
             assert [name("Bea"), name("other")] == [200, 403]  # changed once already; saving the same name is fine
             assert c.get("/api/auth/me").json()["username_locked_until"] > time.time() + 89 * 86400
             db.execute("UPDATE users SET username_changed_at = ? WHERE username = 'Bea'", (time.time() - 91 * 86400,))
-            assert name("ADMIN-example-com") == 409
+            assert name("BOSS-example-com") == 409
             assert c.get("/api/auth/me").json()["username_locked_until"] is None  # a taken name doesn't use up the change
             assert c.get("/api/auth/me", headers=B).json()["email"] is None
             log = c.get("/api/logs", headers=A).json()
@@ -240,7 +246,7 @@ def test_accounts_and_isolation():
             assert [(e["via"], e["label"], e["who"], e["type"]) for e in log[:5]] == [
                 ("share", "friend", "@Bea", "vibrate"), ("share", "friend", "Robin", "vibrate"),
                 ("share", "friend", "@Bea", "stop"), ("share", "friend", "@Bea", "vibrate"),
-                ("api", "test", "@Admin-Example-com", "shock")]
+                ("api", "test", "@boss-example-com", "shock")]
             assert log[0]["shocker"] == "collar" and log[0]["intensity"] == 30 and log[2]["duration_ms"] == 300
             assert c.get("/api/logs", headers=B).json() == []
             assert c.post("/api/control", json={**shock, "intensity": 100}, headers=A).json() == {"ok": True}
@@ -264,7 +270,7 @@ def test_accounts_and_isolation():
             assert c.post(f"/api/shockers/{sa}/vibrate?intensity=101", headers=lim).status_code == 422
             assert c.post("/api/auth/keys", json={"name": "x", "scopes": ["read"], "shocker_ids": [999]}).status_code == 404
             # keys can't manage keys or the account, so a leaked one can't escalate
-            assert c.post("/api/auth/keys", json={"name": "x", "scopes": ["manage"]}, headers=A).status_code == 403
+            assert c.post("/api/auth/keys", json={"name": "x", "scopes": ["read"]}, headers=A).status_code == 403
             keys = {k["name"]: k for k in c.get("/api/auth/keys").json()}
             assert keys["lim"]["shocker_ids"] == [sa] and keys["lim"]["last_used_at"] and keys["test"]["shocker_ids"] is None
             c.delete(f"/api/auth/keys/{keys['lim']['id']}")
@@ -291,6 +297,8 @@ def test_accounts_and_isolation():
         sent.clear()
         assert [c.post("/api/auth/forgot", json={"email": "admin@example.com"}).status_code for _ in range(4)] == [200] * 4
         assert len(sent) == 3
+        # and going over it leaves the last emailed link working
+        assert db.execute("SELECT 1 FROM email_tokens WHERE token_hash = ?", (sha(link_token("reset", "admin@example.com")),)).fetchone()
 
         # password reset logs out everywhere and replaces the password
         auth._hits.clear()
@@ -301,7 +309,8 @@ def test_accounts_and_isolation():
         assert c.post("/api/auth/reset", json={"token": link_token("reset", "admin@example.com"),
                                                "password": "a whole new password"}).status_code == 200
         assert c.post("/api/auth/login", json={"email": "admin@example.com", "password": PW}).status_code == 401
-        assert c.get("/api/state", headers=A).status_code == 401  # API keys die with the reset too
+        assert c.get("/api/state", headers=A).status_code == 200  # API keys and share links keep working
+        assert owner.get("/api/state").status_code == 401
 
         # share link dies with expiry
         db.execute("UPDATE shares SET expires_at = 1 WHERE token = ?", (share,))
@@ -321,6 +330,185 @@ def test_rate_limit_and_closed_signup(monkeypatch):
         monkeypatch.setattr(config, "REGISTRATION_OPEN", False)
         assert c.post("/api/auth/register", json=details("c@example.com")).status_code == 403
         assert c.get("/api/auth/config").json()["registration_open"] is False
+
+
+def test_password_checks_are_limited():
+    with TestClient(app) as c:
+        c.post("/api/auth/register", json=details("guess@example.com"))
+        wrong = {"token": link_token("confirm", "guess@example.com"), "password": "not the password"}
+        assert [c.post("/api/auth/confirm", json=wrong).status_code for _ in range(11)] == [403] * 10 + [429]
+        auth._hits.clear()
+        c.post("/api/auth/confirm", json={**wrong, "password": PW})
+        assert [c.post("/api/auth/delete-account", json={"password": "x"}).status_code for _ in range(11)] == [403] * 10 + [429]
+
+
+def new_shocker(c: TestClient) -> tuple[int, str, dict]:
+    """Device + shocker for whoever is logged in. Returns the shocker's id, the device's token and a share link body."""
+    dev = c.post("/api/devices", json={"name": "esp"}).json()["id"]
+    c.post("/api/shockers", json={"device_id": dev, "name": "s"})
+    sid = c.get("/api/state").json()["shockers"][0]["id"]
+    return sid, c.post(f"/api/devices/{dev}/token").json()["token"], {
+        "name": "l", "shocker_ids": [sid], "types": ["beep"], "max_intensity": 0, "max_duration_ms": 1000}
+
+
+def test_keys_cannot_touch_share_links():
+    with TestClient(app) as c:
+        key = bearer(signup(c, "keys@example.com"))
+        _, _, body = new_shocker(c)
+        token = c.post("/api/shares", json=body).json()["token"]
+        assert c.get("/api/state").json()["shares"][0]["token"] == token
+        assert c.get("/api/state", headers=key).json()["shares"][0]["token"] is None
+        url = f"/api/shares/{token}"
+        assert [r.status_code for r in (c.post("/api/shares", json=body, headers=key), c.put(url, json=body, headers=key),
+                                        c.post(url, json={"disabled": True}, headers=key), c.delete(url, headers=key))] == [403] * 4
+
+
+def test_share_links_for_accounts():
+    with TestClient(app) as c:
+        people = {n: TestClient(app) for n in ("pal", "rival")}
+        signup(c, "host@example.com")
+        for n, p in people.items():
+            signup(p, f"{n}@example.com")
+            assert p.post("/api/auth/username", json={"username": n}).status_code == 200
+        pal, rival, anon = people["pal"], people["rival"], TestClient(app)
+        sid, dtoken, body = new_shocker(c)
+        token = c.post("/api/shares", json={**body, "login_only": True}).json()["token"]
+        edit = lambda **kw: c.put(f"/api/shares/{token}", json={**body, **kw}).json()  # noqa: E731
+        who = lambda: [p.get(f"/api/s/{token}").status_code for p in (anon, pal, rival, c)]  # noqa: E731
+        assert who() == [401, 200, 200, 200]
+        press = lambda p, t="beep": p.post(f"/api/s/{token}/control", json={"shocker_id": sid, "type": t}).status_code  # noqa: E731
+        with c.websocket_connect("/ws/device", headers=bearer(dtoken)):
+            assert [press(anon), press(anon, "stop"), press(pal)] == [401, 200, 200]
+            # the owner gets the same answer whether or not the username exists
+            assert edit(username="nobody-here") == edit(username="@PAL") == {"ok": True}
+            assert [press(anon), press(rival), press(pal), press(rival, "stop")] == [401, 403, 200, 200]
+        assert who() == [401, 200, 403, 200]
+
+        # a rename keeps the link with the person, also after an edit, and not with whoever takes the old name
+        db.execute("UPDATE users SET username_changed_at = NULL")
+        assert pal.post("/api/auth/username", json={"username": "pal2"}).status_code == 200
+        assert rival.post("/api/auth/username", json={"username": "pal"}).status_code == 200
+        assert who() == [401, 200, 403, 200]
+        assert c.get("/api/state").json()["shares"][0]["username"] == "PAL"  # the new name isn't given away
+        edit(username="PAL", name="renamed")
+        assert who() == [401, 200, 403, 200]
+
+        # a name nobody has yet goes to the first account with it that opens the link
+        edit(username="later")
+        assert who() == [401, 403, 403, 200]
+        db.execute("UPDATE users SET username = 'Later' WHERE username = 'pal2'")
+        assert who() == [401, 200, 403, 200]
+        assert c.post("/api/shares", json={**body, "username": "no spaces"}).status_code == 422
+        edit()
+        assert who() == [200] * 4
+
+
+def test_one_link_cannot_wipe_the_log(monkeypatch):
+    monkeypatch.setattr(config, "MAX_LOGS", 3)
+    with TestClient(app) as c:
+        signup(c, "logs@example.com")
+        sid, dtoken, body = new_shocker(c)
+        token = c.post("/api/shares", json=body).json()["token"]
+        with c.websocket_connect("/ws/device", headers=bearer(dtoken)):
+            c.post("/api/control", json={"shocker_id": sid, "type": "beep"})
+            codes = [c.post(f"/api/s/{token}/control", json={"shocker_id": sid, "type": "beep"}).status_code for _ in range(11)]
+            assert codes == [200] * 10 + [429]
+            assert [e["via"] for e in c.get("/api/logs").json()] == ["share"] * 3 + ["web"]
+            assert len(c.get("/api/logs?via=web").json()) == 1 and len(c.get("/api/logs?via=share&label=l").json()) == 3
+            monkeypatch.setattr(config, "MAX_LOGS", 1000)
+            assert {c.post(f"/api/s/{token}/control", json={"shocker_id": sid, "type": "stop"}).status_code for _ in range(30)} == {200}
+            assert len(c.get("/api/logs").json()) == 14  # all 30 sent, 10 logged
+        monkeypatch.setattr(config, "MAX_LOGS_TOTAL", 5)
+        devices.purge_logs()
+        assert len(c.get("/api/logs").json()) == 5
+
+
+def test_other_sites_on_our_domain_cannot_use_the_cookie():
+    with TestClient(app) as c:
+        key = signup(c, "csrf@example.com")
+        post = lambda site, **kw: c.post("/api/shockers/1/shock", headers={"Sec-Fetch-Site": site, **kw}).status_code  # noqa: E731
+        assert [post("same-site"), post("cross-site"), post("same-origin"), post("cross-site", **bearer(key))] == [403, 403, 404, 404]
+
+
+def test_emails_never_delay_the_answer(monkeypatch):
+    async def stuck(*_):
+        await asyncio.sleep(3)
+    monkeypatch.setattr(mail, "send", stuck)
+    with TestClient(app) as c:
+        start = time.time()
+        assert c.post("/api/auth/register", json=details("slow@example.com")).status_code == 200
+        assert c.post("/api/auth/forgot", json={"email": "slow@example.com"}).status_code == 200
+        assert time.time() - start < 2
+
+
+def test_old_unconfirmed_accounts_are_deleted():
+    with TestClient(app) as c:
+        for n in ("old", "asked", "new"):
+            c.post("/api/auth/register", json=details(f"{n}@purge.com"))
+        db.execute("UPDATE users SET created_at = 1 WHERE email IN ('old@purge.com', 'asked@purge.com')")
+        db.execute("DELETE FROM email_tokens WHERE user_id = (SELECT id FROM users WHERE email = 'old@purge.com')")
+        auth.purge_unconfirmed()
+        assert {r["email"] for r in db.execute("SELECT email FROM users WHERE email LIKE '%@purge.com'")} == {"asked@purge.com", "new@purge.com"}
+
+
+def test_reserved_usernames():
+    for name in ("admin", "ADMIN", "4dm1n", "Admin_2", "ad-min", "the_admin", "administrator", "site-administrator", "shocky", "Sh0cky-Help",
+                 "officiaI", "support", "mod", "mod-team", "site_staff", "0wner", "system", "Deleted-User", "heIp"):
+        assert auth.is_reserved(name), name
+    for name in ("badminton", "System-Shock", "stafford", "modest", "help-me", "shock", "lola", "12345", "guest", "sam"):
+        assert not auth.is_reserved(name), name
+    with TestClient(app) as c:
+        for email in ("imp@example.com", "admin@example.com"):  # same answer, so it doesn't show who the admin is
+            assert c.post("/api/auth/register", json=details(email, username="Admin")).status_code == 400
+        signup(c, "imp@example.com")
+        assert c.post("/api/auth/username", json={"username": "shocky"}).status_code == 400
+        assert admin_client().post("/api/auth/username", json={"username": "shocky"}).status_code == 200
+
+
+def test_lookalike_usernames():
+    with TestClient(app) as c:
+        signup(c, "look@example.com")
+        name = lambda n: c.post("/api/auth/username", json={"username": n}).status_code  # noqa: E731
+        assert [name("___"), name("---"), name("\u0430lice"), name("Lisa_Bob")] == [400, 400, 400, 200]
+        other = TestClient(app)
+        for n in ("lisa_bob", "Iisa_bob", "1isa-b0b", "li5a_Bob"):
+            assert other.post("/api/auth/register", json=details("look2@example.com", username=n)).status_code == 409, n
+        db.execute("UPDATE users SET username_changed_at = NULL")
+        assert name("lisa-bob") == 200  # your own name doesn't block you
+        # an unconfirmed sign-up can't hold a lookalike either, or both would exist once it confirms
+        other.post("/api/auth/register", json=details("look2@example.com", username="z0rro"))
+        other.post("/api/auth/register", json=details("look3@example.com", username="zorro"))
+        assert db.execute("SELECT username FROM users WHERE email = 'look2@example.com'").fetchone()["username"] is None
+        db.execute("UPDATE users SET username = '___' WHERE email = 'look@example.com'")
+        assert name("___") == 200  # names from before these rules can stay
+
+
+def test_nicknames():
+    for typed, shown in {
+            "Jose\u0301": "José", "さくら": "さくら", "สวัสดี": "สวัสดี", "हिन्दी": "हिन्दी", "Kim \u2764\ufe0f": "Kim \u2764\ufe0f", "🦊": "🦊",
+            "𝓪𝓭𝓶𝓲𝓷": "admin", "\uff20bob": "bob", "\u200b@bob": "bob", "a\u202eb\u2066c": "abc", "a \n\t b": "a b",
+            "\u200b\u3164\u2800\U000e0041\ufe0f": "", "\u0301\u0301": "", "Z" + "\u0335" * 20 + "o": "Z\u0335\u0335o", "\ufdfa" * 32: None}.items():
+        got = shares.clean_nickname(typed)
+        assert len(got) <= 32 if shown is None else got == shown, (ascii(typed), ascii(got))
+
+
+def test_one_ipv6_home_is_one_address():
+    class Req:
+        headers = {}
+        def __init__(self, ip): self.client = type("C", (), {"host": ip})  # noqa: E704
+    net = lambda ip: auth.client_net(Req(ip))  # noqa: E731
+    assert net("2001:db8:1:200::1") == net("2001:db8:1:2ff:9::9") != net("2001:db8:1:300::1")
+    assert [net("::ffff:1.2.3.4"), net("1.2.3.4"), net("testclient")] == ["1.2.3.4", "1.2.3.4", "testclient"]
+
+
+def test_security_headers():
+    with TestClient(app) as c:
+        for path in ("/", "/login", "/s/x", "/terms", "/api/docs", "/api/state"):
+            h = c.get(path).headers
+            assert "frame-ancestors 'none'" in h["content-security-policy"] and h["x-content-type-options"] == "nosniff"
+        csp, page = c.get("/").headers["content-security-policy"], c.get("/").text
+        assert "'unsafe-inline'" not in csp.split("script-src")[1].split(";")[0]
+        assert re.search(r"https://unpkg\.com/[^/]+/", page).group() in csp  # upgrade both together
 
 
 def test_api_docs():
@@ -396,6 +584,15 @@ def test_live_api():
                 e = until(api, "command")
                 assert (e["via"], e["label"], e["who"], e["type"]) == ("share", "pal", "Kim", "beep")
             assert until(api, "device")["online"] is False
+            # the server dropping the device (here: a new token) is an event too, and clears what it reported
+            with c.websocket_connect("/ws/device", headers=bearer(dtoken)) as esp:
+                esp.receive_json()
+                assert until(api, "device")["online"] is True
+                link.info[dev] = {"fw": "x"}
+                c.post(f"/api/devices/{dev}/token")
+                with pytest.raises(WebSocketDisconnect):
+                    esp.receive_json()
+            assert until(api, "device")["online"] is False and dev not in link.info
 
         # first-message auth (from a client without the site's cookie); a control-only key gets no events
         anon = TestClient(app)
@@ -563,7 +760,9 @@ def test_two_factor_login(monkeypatch):
         def login(code=""):
             auth._hits.clear()
             other.cookies.clear()
-            r = other.post("/api/auth/login", json={**creds, "code": code})
+            r = other.post("/api/auth/login", json=creds)
+            if code:
+                r = other.post("/api/auth/login/code", json={"token": r.json()["totp"], "code": code})
             return r.status_code, other.get("/api/auth/me").status_code
         assert login() == (200, 401)  # right password, no code: asked for one, not logged in
         assert login(now()) == (403, 401)  # the code that turned it on is used up
@@ -574,6 +773,18 @@ def test_two_factor_login(monkeypatch):
         assert login(recovery[0].upper()) == (200, 200)
         assert login(recovery[0]) == (403, 401)
 
+        # second step: a typo doesn't end it, it works once, and it runs out
+        other.cookies.clear()
+        auth._hits.clear()
+        start = lambda: other.post("/api/auth/login", json=creds).json()["totp"]  # noqa: E731
+        step = lambda token, code: other.post("/api/auth/login/code", json={"token": token, "code": code}).status_code  # noqa: E731
+        token = start()
+        assert [step("nope", recovery[3]), step(token, ""), step(token, recovery[3]), step(token, recovery[4])] == [401, 403, 200, 401]
+        token = start()
+        clock[0] += 601
+        assert step(token, recovery[4]) == 401
+        waiting = start()
+
         # a reset link alone doesn't get around it, and asking for the code doesn't burn the link
         other.cookies.clear()
         other.post("/api/auth/forgot", json={"email": "2fa@example.com"})
@@ -582,6 +793,7 @@ def test_two_factor_login(monkeypatch):
         assert other.post("/api/auth/reset", json={**reset, "code": recovery[0]}).status_code == 403
         assert other.get("/api/auth/me").status_code == 401
         assert other.post("/api/auth/reset", json={**reset, "code": recovery[1]}).json() == {"ok": True}
+        assert step(waiting, recovery[4]) == 401  # a login started with the old password is over
 
         # guessing is rate limited, even with the right code at the end
         auth._hits.clear()
@@ -609,6 +821,7 @@ def test_nothing_runs_in_threads():
 
 def test_command_limits(monkeypatch):
     monkeypatch.setattr(config, "MAX_COMMANDS", (2, 60))
+    monkeypatch.setattr(config, "MAX_SHARE_COMMANDS", ((9, 10), (2, 60)))
     monkeypatch.setattr(config, "MAX_LISTENERS", 1)
     with TestClient(app) as c:
         key = signup(c, "busy@example.com")

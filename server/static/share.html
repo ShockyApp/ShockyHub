@@ -69,8 +69,10 @@ Promise.all([request(`/api/s/${token}`), request("/api/auth/me").catch(() => nul
   wait(s.wait_s);
   setInterval(tick, 250);
 }).catch((e) => app.replaceChildren(h("header", { class: "top" },
-  h("h1", {}, e.status === 403 ? "This link is paused" : "This link no longer works"),
-  h("p", { class: "dim" }, e.status === 403 ? "Whoever sent it can unpause it. Reload this page to check again." : "Ask whoever sent it for a new one"))));
+  h("h1", {}, e.status === 401 || e.status === 403 ? e.message : "This link no longer works"),
+  h("p", { class: "dim" }, e.status === 401
+    ? [h("a", { href: "/login", onclick: () => sessionStorage.setItem("next", location.pathname) }, "Log in"), " and you'll come back here."]
+    : e.status === 403 ? "Check with whoever sent it, then reload this page." : "Ask whoever sent it for a new one"))));
 </script>
 </body>
 </html>

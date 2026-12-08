@@ -158,6 +158,7 @@ button.danger { color: #e5484d; }
 .table .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 48px; border-bottom: 1px solid var(--line); }
 .table .row:last-child { border-bottom: none; }
 .grow { flex: 1; min-width: 160px; }
+.hidden-email:not(:hover, :focus) { color: transparent; background: var(--raised); border-radius: 4px; user-select: none; }
 
 /* activity log */
 .table .row .logged { font: 500 13px/20px var(--mono); min-width: 168px; }

@@ -128,7 +128,7 @@ function accountSection() {
             h("button", { class: "shock" }, "Delete account")))))];
 }
 
-const SCOPES = { read: "See devices and shockers", control: "Control shockers", manage: "Add and remove devices, shockers and share links" };
+const SCOPES = { read: "See devices and shockers", control: "Control shockers, and add and remove devices and shockers" };
 let newKey = null;  // shown once, right after it's made
 
 async function apiSection(s, act) {
@@ -172,7 +172,7 @@ async function apiSection(s, act) {
       }) },
       h("div", { class: "fields" }, labeled("Name", h("input", { name: "name", required: true, maxlength: 64, placeholder: "Name" }))),
       h("div", { class: "group" }, h("span", {}, "Permissions"),
-        h("div", { class: "chips" }, Object.entries(SCOPES).map(([v, label]) => chip("scope", v, label, v !== "manage")))),
+        h("div", { class: "chips" }, Object.entries(SCOPES).map(([v, label]) => chip("scope", v, label, true)))),
       h("div", { class: "group" }, h("span", {}, "Control limits"),
         h("div", { class: "chips" }, s.shockers.map((x) => chip("shocker", x.id, x.name, true))),
         h("div", { class: "chips" }, ["shock", "vibrate", "beep"].map((t) => chip("type", t, cap(t), true))),
@@ -201,6 +201,8 @@ async function apiSection(s, act) {
   ];
 }
 
+// Hidden until hovered, or focused by tapping or tabbing to it
+const hiddenEmail = (email) => h("span", { class: "hidden-email", tabindex: 0 }, email);
 let newInvite = null;  // shown once, right after it's made
 
 async function adminSection() {
@@ -210,19 +212,19 @@ async function adminSection() {
   return [
     shown ? h("div", { class: "card" },
       h("div", { class: "head" }, h("strong", {}, "Invite link"), copyButton(shown.url, "Copy link")),
-      h("p", { class: "dim" }, (shown.email ? `We emailed this to ${shown.email}. If it doesn't arrive, send it yourself. ` : "Send this to the person you're inviting. ") +
+      h("p", { class: "dim" }, shown.email ? ["We emailed this to ", hiddenEmail(shown.email), ". If it doesn't arrive, send it yourself. "] : "Send this to the person you're inviting. ",
         "It works for one account, for 7 days, and won't be shown again."),
       h("code", {}, shown.url)) : null,
     h("div", { class: "card table" }, users.map((u) => h("div", { class: "row" },
       h("span", { class: "dot" + (u.disabled ? "" : u.confirmed ? " on" : "") }),
-      h("span", { class: "grow" }, u.username ? `${u.username} · ${u.email}` : u.email),
+      h("span", { class: "grow" }, u.username ? `${u.username} · ` : null, hiddenEmail(u.email)),
       h("span", { class: "meta" }, `${u.disabled ? "disabled" : u.confirmed ? "active" : "unconfirmed"} · ${plural(u.devices, "device")} · joined ${when(u.created_at)}`),
       u.email === me.email ? null : [
         h("button", { class: "quiet", onclick: act(() => api(`/api/admin/users/${u.id}`, { method: "POST", body: { disabled: !u.disabled } })) },
           u.disabled ? "Enable" : "Disable"),
         confirmButton("Delete", "Delete user and all their data?", () => api(`/api/admin/users/${u.id}`, { method: "DELETE" }), "quiet danger")]))),
     invites.length ? h("div", { class: "card table" }, invites.map((i) => h("div", { class: "row" },
-      h("span", { class: "grow" }, i.sent_to ? `Invite sent to ${i.sent_to}` : "Invite link"),
+      h("span", { class: "grow" }, i.sent_to ? ["Invite sent to ", hiddenEmail(i.sent_to)] : "Invite link"),
       h("span", { class: "meta" }, `not used yet · expires ${when(i.expires_at)}`),
       confirmButton("Cancel", "Cancel invite?", () => api(`/api/admin/invites/${i.id}`, { method: "DELETE" }))))) : null,
     adder("Invite someone", h("form", { class: "card", onsubmit: act(async (e) => {
@@ -273,11 +275,20 @@ function confirmButton(label, ask, fn, cls = "quiet") {
 // Create (no sh) or edit a share link. Editing keeps the URL; expiry is re-entered as hours from now.
 function shareForm(sh, s = state) {
   const left = sh?.expires_at ? Math.max(0, Math.ceil((sh.expires_at - Date.now() / 1000) / 360) / 10) : "";
+  // Typed by hand and never checked or suggested, so it can't be used to find out who has an account
+  const username = h("input", { name: "username", minlength: 3, maxlength: 21, pattern: "@?[A-Za-z0-9_\\-]+", title: "Letters, numbers, - or _",
+    autocomplete: "off", spellcheck: "false", placeholder: "Username", value: sh?.username ?? "" });
+  const usernameField = labeled("Username", username);
+  const who = h("select", { name: "who", onchange: () => { usernameField.hidden = !(username.required = who.value === "username"); username.disabled = usernameField.hidden; } },
+    h("option", { value: "anyone" }, "Anyone with the link"), h("option", { value: "account" }, "Anyone logged in"), h("option", { value: "username" }, "One account"));
+  who.value = sh?.username ? "username" : sh?.login_only ? "account" : "anyone";
+  who.dispatchEvent(new Event("change"));
   const done = act(async (e) => {
     const f = e.target, checked = (n) => [...f.querySelectorAll(`[name=${n}]:checked`)].map((c) => c.value);
     const body = { name: field(f, "name"), shocker_ids: checked("shocker").map(Number), types: checked("type"),
       max_intensity: +field(f, "max_i"), max_duration_ms: Math.round(field(f, "max_d") * 1000),
-      expires_hours: +field(f, "exp") || null, cooldown_s: +field(f, "cool") };
+      expires_hours: +field(f, "exp") || null, cooldown_s: +field(f, "cool"),
+      login_only: who.value === "account", username: who.value === "username" ? field(f, "username") : "" };
     await (sh ? api(`/api/shares/${sh.token}`, { method: "PUT", body }) : api("/api/shares", { method: "POST", body }));
     editShare = null;
   });
@@ -289,7 +300,8 @@ function shareForm(sh, s = state) {
       labeled("Max seconds", h("input", { name: "max_d", type: "number", min: 0.3, max: 30, step: 0.1, value: sh ? sh.max_duration_ms / 1000 : 2, required: true }), true),
       labeled("Cooldown seconds", h("input", { name: "cool", type: "number", min: 0, max: 86400, placeholder: "None", value: sh?.cooldown_s || "",
         title: "Wait after each action ends before the link can be used again" }), true),
-      labeled("Expires in hours", h("input", { name: "exp", type: "number", min: 0, step: "any", placeholder: "Never", value: left }), true)),
+      labeled("Expires in hours", h("input", { name: "exp", type: "number", min: 0.1, step: "any", placeholder: "Never", value: left }), true)),
+    h("div", { class: "fields" }, labeled("Who can use it", who), usernameField),
     h("div", { class: "group" }, h("span", {}, "Shockers"),
       h("div", { class: "chips" }, s.shockers.map((x) => chip("shocker", x.id, x.name, sh ? sh.shocker_ids.includes(x.id) : true)))),
     h("div", { class: "group" }, h("span", {}, "Allowed"),
@@ -301,10 +313,10 @@ function shareForm(sh, s = state) {
 let logFilter = "";  // "" = everything, "web", "api", or "share:<link name>"
 
 async function logSection(s) {
-  const entries = await api("/api/logs?limit=500");
-  const source = (e) => e.via === "share" ? `share:${e.label}` : e.via;
-  const shareNames = [...new Set([...s.shares.map((x) => x.name), ...entries.filter((e) => e.via === "share").map((e) => e.label)])];
-  const shown = entries.filter((e) => !logFilter || source(e) === logFilter);
+  const [filterVia, ...filterName] = logFilter.split(":");  // filtered by the server, so a busy source can't hide the others
+  const entries = await api("/api/logs?" + new URLSearchParams({ limit: 500, ...(filterVia && { via: filterVia }),
+    ...(filterName.length && { label: filterName.join(":") }) }));
+  const shareNames = [...new Set([...(filterName.length ? [filterName.join(":")] : []), ...s.shares.map((x) => x.name), ...entries.filter((e) => e.via === "share").map((e) => e.label)])];
   const via = (e) => e.via === "web" ? "Website" : e.via === "api" ? `API key "${e.label}"` : `Share link "${e.label}"`;
   const what = (e) => e.type === "stop" ? "Stop" : `${cap(e.type)} ${e.type === "beep" ? "" : e.intensity + "% · "}${(e.duration_ms / 1000).toFixed(1)} s`;
   const filter = h("select", { "aria-label": "Show", onchange: (e) => { logFilter = e.target.value; load(); } },
@@ -313,8 +325,8 @@ async function logSection(s) {
   filter.value = logFilter;
   return [
     h("div", { class: "fields" }, h("label", { class: "field", style: "flex: 0 1 280px" }, h("span", {}, "Show"), filter),
-      h("p", { class: "dim grow" }, "Newest first · keeps the latest 1000, up to 30 days")),
-    shown.length ? h("div", { class: "card table" }, shown.map((e) => h("div", { class: "row" },
+      h("p", { class: "dim grow" }, "Newest first · keeps the latest 1000 from each source, up to 30 days")),
+    entries.length ? h("div", { class: "card table" }, entries.map((e) => h("div", { class: "row" },
       h("span", { class: "meta", title: new Date(e.at * 1000).toLocaleString() }, when(e.at)),
       h("strong", { class: e.type === "shock" ? "logged shock" : "logged" }, what(e)),
       h("span", { class: "grow" }, e.shocker),
@@ -360,6 +372,7 @@ async function load() {
         const limits = [sh.shocker_ids.map((i) => shockerName[i] ?? "deleted shocker").join(", "),
           sh.types.map(cap).join(", "), `up to ${sh.max_intensity}%`, `up to ${(sh.max_duration_ms / 1000).toFixed(1)} s`,
           sh.cooldown_s ? `${sh.cooldown_s} s cooldown` : null,
+          sh.username ? `only @${sh.username}` : sh.login_only ? "logged-in accounts only" : null,
           sh.expires_at ? `${sh.expires_at < Date.now() / 1000 ? "expired" : "expires"} ${when(sh.expires_at)}` : "no expiry"].filter(Boolean);
         return h("div", { class: "card" },
           h("div", { class: "head" }, h("strong", {}, sh.name),

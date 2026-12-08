@@ -21,11 +21,12 @@ CREATE TABLE IF NOT EXISTS users (
     -- two-factor login: on once totp_last (the last 30 s step used, so a code works once) is set; recovery codes hashed, as JSON
     totp_secret TEXT, totp_last INTEGER, recovery_codes TEXT,
     invite TEXT);  -- token_hash of the invite an unconfirmed account signed up with
+CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users (username COLLATE NOCASE);
 -- Invite links open the sign-up page while sign-ups are closed. Used up when the new account is confirmed, so a typo in
 -- the email doesn't waste one. sent_to is only for the admin's list.
 CREATE TABLE IF NOT EXISTS invites (
     id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, sent_to TEXT NOT NULL, expires_at REAL NOT NULL);
--- scopes: JSON subset of read/control/manage. Control limits work like a share link's; shocker_ids NULL = all shockers
+-- scopes: JSON subset of read/control. Control limits work like a share link's; shocker_ids NULL = all shockers
 CREATE TABLE IF NOT EXISTS api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
     shocker_ids TEXT, types TEXT NOT NULL, max_intensity INTEGER NOT NULL, max_duration_ms INTEGER NOT NULL,
@@ -55,11 +56,15 @@ CREATE TABLE IF NOT EXISTS logs (
     intensity INTEGER NOT NULL, duration_ms INTEGER NOT NULL, via TEXT NOT NULL, label TEXT, who TEXT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS logs_user ON logs (user_id, id);
+CREATE INDEX IF NOT EXISTS logs_source ON logs (user_id, via, label, id);
 -- cooldown_s: wait after each action ends, for everyone using the link; busy_until: when its last action ends
+-- login_only: visitors need an account. username: only this one, as the owner typed it. It may not exist, and the owner is
+-- never told. username_id: the account it meant when saved or first used, so a rename can't hand the link to someone else.
 CREATE TABLE IF NOT EXISTS shares (
     token TEXT PRIMARY KEY, name TEXT NOT NULL, shocker_ids TEXT NOT NULL, types TEXT NOT NULL,
     max_intensity INTEGER NOT NULL, max_duration_ms INTEGER NOT NULL, expires_at REAL,
     cooldown_s INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0, busy_until REAL NOT NULL DEFAULT 0,
+    login_only INTEGER NOT NULL DEFAULT 0, username TEXT, username_id INTEGER,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE);
 """)
 
@@ -69,34 +74,12 @@ def new_hotspot_pass() -> str:
     return "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(12))
 
 
-# Databases from before the setup hotspot: add the columns and give every device a password
-_have = {r["name"] for r in db.execute("PRAGMA table_info(devices)")}
-for col, kind in [("hotspot_pass", "TEXT"), ("pair_hash", "TEXT"), ("pair_expires", "REAL")]:
-    if col not in _have:
-        db.execute(f"ALTER TABLE devices ADD COLUMN {col} {kind}")  # ALTER can't add UNIQUE; lookups are by hash anyway
-for (device_id,) in db.execute("SELECT id FROM devices WHERE hotspot_pass IS NULL").fetchall():
-    db.execute("UPDATE devices SET hotspot_pass = ? WHERE id = ?", (new_hotspot_pass(), device_id))
+def looks(name: str | None) -> str | None:
+    """Usernames that look the same give the same answer: bob and b0b, Iisa and lisa, sam_1 and sam-l."""
+    return name and name.lower().translate(str.maketrans("01l5_", "oiis-")).replace("rn", "m")
 
-# Databases from before usernames: add the column and drop the emails that logs used to show
-_have = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
-if "username" not in _have:
-    db.execute("UPDATE logs SET who = NULL WHERE who IN (SELECT email FROM users)")
-    db.execute("ALTER TABLE users ADD COLUMN username TEXT")
-for col, kind in [("username_changed_at", "REAL"), ("totp_secret", "TEXT"), ("totp_last", "INTEGER"), ("recovery_codes", "TEXT"),
-                  ("invite", "TEXT")]:
-    if col not in _have:
-        db.execute(f"ALTER TABLE users ADD COLUMN {col} {kind}")
-db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users (username COLLATE NOCASE)")
 
-# Databases from before share link cooldowns and the off switch
-_have = {r["name"] for r in db.execute("PRAGMA table_info(shares)")}
-for col, kind in [("cooldown_s", "INTEGER"), ("disabled", "INTEGER"), ("busy_until", "REAL")]:
-    if col not in _have:
-        db.execute(f"ALTER TABLE shares ADD COLUMN {col} {kind} NOT NULL DEFAULT 0")
-
-# The top used to be 99, which 100 now equals, so full-power limits become 100
-for table in ("shares", "api_keys"):
-    db.execute(f"UPDATE {table} SET max_intensity = 100 WHERE max_intensity = 99")
+db.create_function("looks", 1, looks, deterministic=True)  # for queries only: in an index, other SQLite tools couldn't write to the table
 
 
 def one(sql: str, *args):

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from . import config, link
-from .auth import client_ip, limit, limit_commands, requires, shown_name
+from .auth import client_net, limit, limit_commands, requires, shown_name
 from .db import db, new_hotspot_pass, one, rows, sha
 
 router = APIRouter(prefix="/api")
@@ -46,15 +46,17 @@ async def state(user: dict = Depends(requires("read"))):
         d["info"] = link.info.get(d["id"])  # fw, chip, pin, pins; None while offline or on firmware before 6
     shockers = rows("SELECT s.* FROM shockers s JOIN devices d ON d.id = s.device_id "
                     "WHERE d.user_id = ? ORDER BY s.id", user["id"])
-    shares = rows("SELECT token, name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s, disabled "
+    shares = rows("SELECT token, name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s, disabled, login_only, username "
                   "FROM shares WHERE user_id = ? ORDER BY name", user["id"])
     for s in shares:
         s["shocker_ids"], s["types"] = json.loads(s["shocker_ids"]), json.loads(s["types"])
+        if user["key"]:  # the token is all it takes to use a link, and a key mustn't get past its own limits that way
+            s["token"] = None
     return {"devices": devices, "shockers": shockers, "shares": shares, "firmware": config.FIRMWARE_DIR.is_dir()}
 
 
 @router.post("/devices")
-async def add_device(body: Named, user: dict = Depends(requires("manage"))):
+async def add_device(body: Named, user: dict = Depends(requires("control"))):
     if one("SELECT COUNT(*) n FROM devices WHERE user_id = ?", user["id"])["n"] >= config.MAX_DEVICES:
         raise HTTPException(400, f"You can have up to {config.MAX_DEVICES} devices")
     # Placeholder token nobody knows; the setup wizard sets a real one with /token
@@ -64,7 +66,7 @@ async def add_device(body: Named, user: dict = Depends(requires("manage"))):
 
 
 @router.post("/devices/{device_id}/token")
-async def new_device_token(device_id: int, user: dict = Depends(requires("manage"))):
+async def new_device_token(device_id: int, user: dict = Depends(requires("control"))):
     """New token for the setup wizard to write to the ESP32. The old one stops working right away.
     hotspot_pass goes to the ESP32 with it, for its fallback setup hotspot; it never changes."""
     d = own_device(device_id, user)
@@ -84,7 +86,7 @@ def _pair_key(code: str) -> str:
 
 
 @router.post("/devices/{device_id}/pair-code")
-async def new_pair_code(device_id: int, user: dict = Depends(requires("manage"))):
+async def new_pair_code(device_id: int, user: dict = Depends(requires("control"))):
     """Short code for the device's setup hotspot page. The device trades it at /api/pair for a token.
     Until then the current token keeps working, so the device stays online."""
     own_device(device_id, user)
@@ -101,7 +103,7 @@ class PairCode(BaseModel):
 @router.post("/pair")
 async def pair(body: PairCode, request: Request):
     """Called by the ESP32 itself: pairing code in, device token and hotspot password out. Single use."""
-    limit(f"pair:{client_ip(request)}", 20, 3600)  # 31^8 codes, 30 min life: guessing is hopeless at this rate
+    limit(f"pair:{client_net(request)}", 20, 3600)  # 31^8 codes, 30 min life: guessing is hopeless at this rate
     d = one("SELECT d.id, d.hotspot_pass FROM devices d JOIN users u ON u.id = d.user_id "
             "WHERE d.pair_hash = ? AND d.pair_expires > ? AND u.disabled = 0", sha(_pair_key(body.code)), time.time())
     if not d:
@@ -118,7 +120,7 @@ class Pin(BaseModel):
 
 
 @router.post("/devices/{device_id}/pin")
-async def set_pin(device_id: int, body: Pin, user: dict = Depends(requires("manage"))):
+async def set_pin(device_id: int, body: Pin, user: dict = Depends(requires("control"))):
     """Move the TX pin on the live device. It checks the pin itself too, and reports back in its info."""
     own_device(device_id, user)
     ws, info = link.online.get(device_id), link.info.get(device_id)
@@ -141,7 +143,7 @@ async def device_logs(device_id: int, user: dict = Depends(requires("read"))):
 
 
 @router.delete("/devices/{device_id}")
-async def delete_device(device_id: int, user: dict = Depends(requires("manage"))):
+async def delete_device(device_id: int, user: dict = Depends(requires("control"))):
     own_device(device_id, user)
     db.execute("DELETE FROM devices WHERE id = ?", (device_id,))
     link.logs.pop(device_id, None)
@@ -150,7 +152,7 @@ async def delete_device(device_id: int, user: dict = Depends(requires("manage"))
 
 
 @router.post("/shockers")
-async def add_shocker(body: NewShocker, user: dict = Depends(requires("manage"))):
+async def add_shocker(body: NewShocker, user: dict = Depends(requires("control"))):
     own_device(body.device_id, user)
     n = one("SELECT COUNT(*) n FROM shockers s JOIN devices d ON d.id = s.device_id WHERE d.user_id = ?", user["id"])["n"]
     if n >= config.MAX_SHOCKERS:
@@ -161,7 +163,7 @@ async def add_shocker(body: NewShocker, user: dict = Depends(requires("manage"))
 
 
 @router.delete("/shockers/{shocker_id}")
-async def delete_shocker(shocker_id: int, user: dict = Depends(requires("manage"))):
+async def delete_shocker(shocker_id: int, user: dict = Depends(requires("control"))):
     db.execute("DELETE FROM shockers WHERE id = ? AND device_id IN (SELECT id FROM devices WHERE user_id = ?)",
                (shocker_id, user["id"]))
     await link.revoke_tickets(user["id"])
@@ -189,7 +191,7 @@ async def control(c: Control, user: dict = Depends(requires("control"))):
     if not s:
         raise HTTPException(404, "No such shocker")
     if c.type != "stop":
-        limit_commands(f"user:{user['id']}")
+        limit_commands(f"user:{user['id']}", config.MAX_COMMANDS)
     result = await link.send(s["device_id"], s["rf_id"], c.type, c.intensity, c.duration_ms)
     key = user["key"]
     log(user["id"], s["name"], c, "api" if key else "web", key and key["name"], shown_name(user))
@@ -197,7 +199,7 @@ async def control(c: Control, user: dict = Depends(requires("control"))):
 
 
 def log(owner_id: int, shocker: str, c: Control, via: str, label: str | None, who: str | None):
-    """Record a command that reached the device, keeping the newest MAX_LOGS per account."""
+    """Record a command that reached the device, keeping the newest MAX_LOGS per source."""
     intensity = 0 if c.type == "stop" else c.intensity  # stop is always vibrate 0 for 300 ms on the wire
     duration = 300 if c.type == "stop" else c.duration_ms
     entry = {"at": time.time(), "shocker": shocker, "type": c.type, "intensity": intensity, "duration_ms": duration,
@@ -205,8 +207,9 @@ def log(owner_id: int, shocker: str, c: Control, via: str, label: str | None, wh
     db.execute("INSERT INTO logs (user_id, at, shocker, type, intensity, duration_ms, via, label, who) "
                "VALUES (:user_id, :at, :shocker, :type, :intensity, :duration_ms, :via, :label, :who)", {**entry, "user_id": owner_id})
     link.publish(owner_id, {"event": "command", "shocker_id": c.shocker_id, **entry})
-    db.execute("DELETE FROM logs WHERE user_id = ? AND id <= (SELECT id FROM logs WHERE user_id = ? "
-               "ORDER BY id DESC LIMIT 1 OFFSET ?)", (owner_id, owner_id, config.MAX_LOGS))
+    source = owner_id, via, label
+    db.execute("DELETE FROM logs WHERE user_id = ? AND via = ? AND label IS ? AND id <= (SELECT id FROM logs "
+               "WHERE user_id = ? AND via = ? AND label IS ? ORDER BY id DESC LIMIT 1 OFFSET ?)", (*source, *source, config.MAX_LOGS))
 
 
 def log_local(owner_id: int, device_id: int, key_id: int, shocker_id: int, type_: int, intensity: int, duration_ms: int):
@@ -221,13 +224,17 @@ def log_local(owner_id: int, device_id: int, key_id: int, shocker_id: int, type_
 
 def purge_logs():
     db.execute("DELETE FROM logs WHERE at < ?", (time.time() - config.LOG_DAYS * 86400,))
+    db.execute("DELETE FROM logs WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY user_id ORDER BY id DESC) n "
+               "FROM logs) WHERE n > ?)", (config.MAX_LOGS_TOTAL,))
 
 
 @router.get("/logs")
-async def logs(limit: int = Query(200, ge=1, le=1000), user: dict = Depends(requires("read"))):
+async def logs(limit: int = Query(200, ge=1, le=1000), via: Literal["web", "api", "share"] | None = None,
+               label: str | None = Query(None, description="Only this key or share link, by name"), user: dict = Depends(requires("read"))):
     """Commands sent to your shockers, newest first: from the website, API keys and share links (with the nickname used)."""
     return rows("SELECT at, shocker, type, intensity, duration_ms, via, label, who FROM logs "
-                "WHERE user_id = ? ORDER BY id DESC LIMIT ?", user["id"], limit)
+                "WHERE user_id = ? AND via = ifnull(?, via) AND label IS ifnull(?, label) ORDER BY id DESC LIMIT ?",
+                user["id"], via, label, limit)
 
 
 @router.post("/shockers/{shocker_id}/{type}")

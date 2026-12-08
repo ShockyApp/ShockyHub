@@ -133,8 +133,8 @@ async def device_ws(ws: WebSocket):
         pass
     finally:
         pinger.cancel()
-        if online.get(device_id) is ws:
-            del online[device_id]
+        if online.get(device_id) in (ws, None):  # None: kicked. Otherwise a newer connection took over
+            online.pop(device_id, None)
             latency.pop(device_id, None)
             info.pop(device_id, None)
             local.pop(device_id, None)

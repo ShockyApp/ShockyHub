@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from typing import Literal
+from typing import Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -68,9 +68,9 @@ def limit(key: str, n: int, per: float):
         raise HTTPException(429, "Too many attempts. Wait a while and try again")
 
 
-def limit_commands(key: str):
+def limit_commands(key: str, *limits: tuple[int, int]):
     """Never call this for a stop: stopping is always allowed."""
-    if not allow(f"commands:{key}", *config.MAX_COMMANDS):
+    if not all(allow(f"commands:{key}:{per}", n, per) for n, per in limits):
         raise HTTPException(429, "Too many commands. Slow down")
 
 
@@ -82,6 +82,18 @@ def client_ip(request: Request) -> str:
     except ValueError:
         trusted = False
     return (trusted and request.headers.get("x-real-ip")) or peer
+
+
+def client_net(request: Request) -> str:
+    """What per-IP limits count. One home gets a whole block of IPv6 addresses, usually a /56, so that counts as one."""
+    ip = client_ip(request)
+    try:
+        parsed = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if parsed.version == 4 or parsed.ipv4_mapped:
+        return str(getattr(parsed, "ipv4_mapped", None) or parsed)
+    return str(ipaddress.ip_network((int(parsed), 56), strict=False))
 
 
 async def verify_turnstile(token: str, ip: str):
@@ -153,7 +165,7 @@ def is_admin(user) -> bool:
 
 
 bearer = HTTPBearer(auto_error=False, description="An API key from the API tab, e.g. ss_...")
-SCOPES = ("read", "control", "manage")
+SCOPES = ("read", "control")
 
 
 async def current_user(request: Request, cred: HTTPAuthorizationCredentials | None = Depends(bearer)) -> dict:
@@ -165,6 +177,10 @@ async def current_user(request: Request, cred: HTTPAuthorizationCredentials | No
             user = one("SELECT * FROM users WHERE id = ?", key["user_id"])
             db.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (time.time(), key["id"]))
     elif token := request.cookies.get("session"):
+        # The cookie also comes along when another site on our domain (blog.example.com) posts here. WebSockets have no
+        # method; live.py checks their origin
+        if request.scope.get("method", "GET") not in ("GET", "HEAD") and request.headers.get("sec-fetch-site") in ("same-site", "cross-site"):
+            raise HTTPException(403, "Requests from other sites aren't allowed")
         user = one("SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id "
                    "WHERE s.token_hash = ? AND s.expires_at > ?", sha(token), time.time())
     if not user or user["disabled"] or not user["confirmed"]:
@@ -194,6 +210,12 @@ async def admin_user(user: dict = Depends(browser_user)) -> dict:
     return user
 
 
+async def need_password(user: dict, password: str):
+    limit(f"password:{user['id']}", 10, 900)
+    if not await check_password(password, user["pw_hash"]):
+        raise HTTPException(403, "Wrong password")
+
+
 async def end_account(user_id: int):
     """Log a user out everywhere and drop their devices' connections (used by disable and delete)."""
     db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
@@ -213,12 +235,16 @@ async def erase_account(user_id: int):
 
 # ---- emailed one-time links (token goes in the URL fragment, so it never reaches server logs) ----
 
-def make_link(user_id: int, purpose: str, hours: float) -> str:
+def make_token(user_id: int, purpose: str, hours: float) -> str:
     token = secrets.token_urlsafe(32)
     db.execute("DELETE FROM email_tokens WHERE user_id = ? AND purpose = ?", (user_id, purpose))  # only the newest link works
     db.execute("INSERT INTO email_tokens (token_hash, user_id, purpose, expires_at) VALUES (?, ?, ?, ?)",
                (sha(token), user_id, purpose, time.time() + hours * 3600))
-    return f"{config.BASE_URL}/{purpose}#{token}"
+    return token
+
+
+def make_link(user_id: int, purpose: str, hours: float) -> str:
+    return f"{config.BASE_URL}/{purpose}#{make_token(user_id, purpose, hours)}"
 
 
 def link_user(token: str, purpose: str) -> int:
@@ -235,16 +261,25 @@ def use_link(token: str, purpose: str) -> int:
     return user_id
 
 
-async def send_capped(email: str, subject: str, body: str):
-    """At most 3 emails per address per hour. Over the cap we skip silently: an error here would reveal the account exists."""
-    if allow(f"mail:{email}", 3, 3600):
-        await mail.send(email, subject, body)
+_sending: set[asyncio.Task] = set()  # asyncio only keeps weak references to tasks
 
 
-async def send_confirm(user_id: int, email: str):
-    await send_capped(email, "Confirm your Shocky account",
-                    f"Confirm your email to finish creating your account:\n\n{make_link(user_id, 'confirm', 24)}\n\n"
-                    "The link works for 24 hours. If you didn't sign up, ignore this email.")
+def send_capped(email: str, subject: str, body: Callable[[], str]):
+    """At most 3 emails per address per hour. Over the cap we skip silently: an error here would reveal the account exists.
+    Doesn't wait for the mail server, or a slow answer would reveal it too. body() only runs if the email is sent, so
+    going over the cap doesn't replace the link in the last one."""
+    async def send():
+        if allow(f"mail:{email}", 3, 3600):
+            await mail.send(email, subject, body())
+    task = asyncio.create_task(send())
+    _sending.add(task)
+    task.add_done_callback(_sending.discard)
+
+
+def send_confirm(user_id: int, email: str):
+    send_capped(email, "Confirm your Shocky account", lambda:
+                f"Confirm your email to finish creating your account:\n\n{make_link(user_id, 'confirm', 24)}\n\n"
+                "The link works for 24 hours. If you didn't sign up, ignore this email.")
 
 
 # ---- endpoints ----
@@ -253,7 +288,11 @@ class Credentials(BaseModel):
     email: str = Field(max_length=254)
     password: str = Field(min_length=1, max_length=200)
     turnstile: str = ""
-    code: str = Field("", max_length=32)  # login with two-factor on
+
+
+class LoginCode(BaseModel):
+    token: str = Field(max_length=100)
+    code: str = Field(max_length=32)
 
 
 class SignUp(Credentials):
@@ -294,14 +333,35 @@ def purge_invites():
     db.execute("DELETE FROM invites WHERE expires_at < ?", (time.time() - 86400,))
 
 
-def free_username(name: str, user_id: int = 0) -> str:
+def purge_unconfirmed():
+    # not while an emailed link still works: they may have just asked for a new one
+    now = time.time()
+    db.execute("DELETE FROM users WHERE confirmed = 0 AND created_at < ? AND id NOT IN (SELECT user_id FROM email_tokens WHERE expires_at > ?)",
+               (now - config.UNCONFIRMED_DAYS * 86400, now))
+
+
+# Names that sound like whoever runs the site. Only strong words match inside a longer name, and only at its start or end,
+# so badminton and System-Shock are fine. l counts as i, because a capital I looks like one.
+_ROLES = "admin|moderator|official|shocky|support"
+RESERVED = re.compile((f"({_ROLES}).*|.*({_ROLES}|administrator)|(.*-)?(mods?|staff|owner)(-.*)?|"
+                       "anonymous|api|deleted-?user|help|helpdesk|root|security|server|system|team|website").replace("l", "i"))
+
+
+def is_reserved(name: str) -> bool:
+    plain = name.lower().rstrip("0123456789-_").translate(str.maketrans("013457l_", "oieasti-"))  # 4dm1n, Admin_2
+    return bool(RESERVED.fullmatch(plain) or RESERVED.fullmatch(plain.replace("-", "")))
+
+
+def free_username(name: str, user_id: int = 0, admin: bool = False) -> str:
     """Check a wanted username. Unconfirmed accounts can't hold one: they give it up here and choose again if they ever confirm."""
     name = name.strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{3,20}", name):
-        raise HTTPException(400, "Use 3 to 20 letters, numbers, - or _ for your username")
-    if one("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE AND confirmed = 1 AND id != ?", name, user_id):
-        raise HTTPException(409, "That username is taken")
-    db.execute("UPDATE users SET username = NULL WHERE username = ? COLLATE NOCASE AND confirmed = 0", (name,))
+    if not re.fullmatch(r"(?=.*[A-Za-z0-9])[A-Za-z0-9_-]{3,20}", name):
+        raise HTTPException(400, "Use 3 to 20 letters, numbers, - or _ for your username, with at least one letter or number")
+    if is_reserved(name) and not admin:
+        raise HTTPException(400, "That username is reserved. Choose another")
+    if one("SELECT 1 FROM users WHERE looks(username) = looks(?) AND confirmed = 1 AND id != ?", name, user_id):
+        raise HTTPException(409, "That username is taken, or looks too much like one that is")
+    db.execute("UPDATE users SET username = NULL WHERE looks(username) = looks(?) AND confirmed = 0", (name,))
     return name
 
 
@@ -319,7 +379,7 @@ def activate(user_id: int):
 @router.post("/register")
 async def register(body: SignUp, request: Request):
     ip = client_ip(request)
-    limit(f"register:{ip}", 10, 3600)
+    limit(f"register:{client_net(request)}", 10, 3600)
     invite = sha(body.invite) if body.invite else None
     if invite and not one("SELECT 1 FROM invites WHERE token_hash = ? AND expires_at > ?", invite, time.time()):
         invite = None
@@ -332,29 +392,30 @@ async def register(body: SignUp, request: Request):
         raise HTTPException(400, "Use a password of at least 10 characters")
     pw_hash = await hash_password(body.password)
     # No awaits from here until the account is written, so two sign-ups can't race for a name or email
-    username = free_username(body.username)
+    username = free_username(body.username)  # no exception for ADMIN_EMAIL here: it would show which email that is
     user = one("SELECT * FROM users WHERE email = ?", email)
     # Same answer whether or not the email exists, so sign-up can't be used to find accounts.
     if user and user["confirmed"]:
-        await send_capped(email, "Shocky sign-up attempt",
-                        f"Someone tried to create an account with this email, but you already have one.\n\n"
-                        f"Log in: {config.BASE_URL}/login\nForgot your password? {config.BASE_URL}/forgot")
+        send_capped(email, "Shocky sign-up attempt", lambda:
+                    f"Someone tried to create an account with this email, but you already have one.\n\n"
+                    f"Log in: {config.BASE_URL}/login\nForgot your password? {config.BASE_URL}/forgot")
     elif user:  # unconfirmed: never take this password (it may not be the owner's); the inbox owner sets one instead
         db.execute("UPDATE users SET username = ?, invite = ? WHERE id = ?", (username, invite, user["id"]))
-        await send_capped(email, "Finish creating your Shocky account",
-                          f"Set your password to finish creating your account:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
-                          "The link works for 1 hour. If you didn't sign up, ignore this email.")
+        send_capped(email, "Finish creating your Shocky account", lambda:
+                    f"Set your password to finish creating your account:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
+                    "The link works for 1 hour. If you didn't sign up, ignore this email.")
     else:
         cur = db.execute("INSERT INTO users (email, pw_hash, created_at, username, invite) VALUES (?, ?, ?, ?, ?)",
                          (email, pw_hash, time.time(), username, invite))
-        await send_confirm(cur.lastrowid, email)
+        send_confirm(cur.lastrowid, email)
     return {"ok": True}
 
 
 @router.post("/confirm")
 async def confirm(body: NewPassword, response: Response):
     """Needs the sign-up password too, so an inbox owner can't confirm an account someone else made with their email."""
-    user = one("SELECT pw_hash FROM users WHERE id = ?", link_user(body.token, "confirm"))
+    user = one("SELECT id, pw_hash FROM users WHERE id = ?", link_user(body.token, "confirm"))
+    limit(f"confirm:{user['id']}", 10, 900)
     if not await check_password(body.password, user["pw_hash"]):
         raise HTTPException(403, "Wrong password. Enter the one you signed up with, or use Forgot password")
     activate(link_user(body.token, "confirm"))
@@ -366,21 +427,37 @@ async def confirm(body: NewPassword, response: Response):
 @router.post("/login")
 async def login(body: Credentials, request: Request, response: Response):
     ip, email = client_ip(request), body.email.strip().lower()
-    limit(f"login:{ip}", 10, 900)
-    limit(f"login:{email}", 10, 900)
+    limit(f"login:{client_net(request)}", 10, 900)
     await verify_turnstile(body.turnstile, ip)
+    limit(f"login:{email}", 10, 900)  # after the captcha, so junk requests can't lock someone out
     user = one("SELECT * FROM users WHERE email = ?", email)
-    if not await check_password(body.password, user["pw_hash"] if user else DUMMY_HASH) or not user:
-        raise HTTPException(401, "Wrong email or password")
+    ok = await check_password(body.password, user["pw_hash"] if user else DUMMY_HASH) and user
+    if ok and not user["confirmed"]:
+        send_confirm(user["id"], email)
+    # One answer for all of these. Otherwise you could sign up with someone's email and then log in: "confirm your email"
+    # would mean it was free, "wrong password" that they already had an account
+    if not ok or not user["confirmed"]:
+        raise HTTPException(401, "Wrong email or password. If you just signed up, confirm your email first: check your inbox for the link")
     if user["disabled"]:
         raise HTTPException(403, "This account is disabled")
-    if not user["confirmed"]:
-        await send_confirm(user["id"], email)
-        raise HTTPException(403, "Confirm your email first. We sent you a new link")
-    if user["totp_last"] is not None and not body.code:
-        return {"ok": False, "totp": True}  # right password; the page now asks for the code
-    check_second_factor(user["id"], body.code)
+    if user["totp_last"] is not None:  # the token proves the captcha and password were right, so /login/code needs neither
+        return {"ok": False, "totp": make_token(user["id"], "login", 10 / 60)}
     start_session(response, user["id"])
+    return {"ok": True}
+
+
+@router.post("/login/code")
+async def login_code(body: LoginCode, response: Response):
+    """Second step of a login with two-factor on."""
+    try:
+        user_id = link_user(body.token, "login")
+    except HTTPException:
+        raise HTTPException(401, "This login has expired. Go back and log in again")
+    if one("SELECT disabled FROM users WHERE id = ?", user_id)["disabled"]:
+        raise HTTPException(403, "This account is disabled")
+    check_second_factor(user_id, body.code)
+    use_link(body.token, "login")  # only now, so a typo doesn't mean starting over
+    start_session(response, user_id)
     return {"ok": True}
 
 
@@ -395,14 +472,14 @@ async def logout(request: Request, response: Response):
 @router.post("/forgot")
 async def forgot(body: EmailOnly, request: Request):
     ip = client_ip(request)
-    limit(f"forgot:{ip}", 5, 3600)
+    limit(f"forgot:{client_net(request)}", 5, 3600)
     await verify_turnstile(body.turnstile, ip)
     email = clean_email(body.email)
     user = one("SELECT * FROM users WHERE email = ? AND disabled = 0", email)
     if user:
-        await send_capped(email, "Reset your Shocky password",
-                        f"Set a new password here:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
-                        "The link works for 1 hour. If you didn't ask for this, ignore this email.")
+        send_capped(email, "Reset your Shocky password", lambda:
+                    f"Set a new password here:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
+                    "The link works for 1 hour. If you didn't ask for this, ignore this email.")
     return {"ok": True}  # same answer either way
 
 
@@ -416,8 +493,7 @@ async def reset(body: NewPassword, response: Response):
     use_link(body.token, "reset")
     db.execute("UPDATE users SET pw_hash = ? WHERE id = ?", (await hash_password(body.password), user_id))
     db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))  # log out everywhere else
-    db.execute("DELETE FROM api_keys WHERE user_id = ?", (user_id,))  # keys too, or an intruder's key survives the reset
-    await link.revoke_tickets(user_id)
+    db.execute("DELETE FROM email_tokens WHERE user_id = ?", (user_id,))  # and end logins still waiting for a code
     start_session(response, user_id)
     return {"ok": True}
 
@@ -443,9 +519,9 @@ class Username(BaseModel):
 @router.post("/username")
 async def set_username(body: Username, user: dict = Depends(browser_user)):
     limit(f"username:{user['id']}", 20, 3600)
-    name = free_username(body.username, user["id"])
-    if name == user["username"]:
+    if body.username.strip() == user["username"]:  # before the checks: older names may not pass them
         return {"ok": True}
+    name = free_username(body.username, user["id"], is_admin(user))
     if until := username_locked_until(user):
         raise HTTPException(403, f"You can change your username again in {math.ceil((until - time.time()) / 86400)} days")
     db.execute("UPDATE users SET username = ?, username_changed_at = ? WHERE id = ?",
@@ -457,7 +533,7 @@ async def set_username(body: Username, user: dict = Depends(browser_user)):
 
 class NewKey(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    scopes: list[Literal["read", "control", "manage"]] = Field(min_length=1)
+    scopes: list[Literal["read", "control"]] = Field(min_length=1)
     shocker_ids: list[int] | None = Field(None, max_length=config.MAX_SHOCKERS, description="null = all, including ones added later")
     types: list[Literal["shock", "vibrate", "beep"]] = ["shock", "vibrate", "beep"]
     max_intensity: int = Field(100, ge=0, le=100)
@@ -500,8 +576,7 @@ async def delete_key(key_id: int, user: dict = Depends(browser_user)):
 
 @router.post("/delete-account")
 async def delete_account(body: Password, response: Response, user: dict = Depends(browser_user)):
-    if not await check_password(body.password, user["pw_hash"]):
-        raise HTTPException(403, "Wrong password")
+    await need_password(user, body.password)
     await erase_account(user["id"])
     response.delete_cookie("session")
     return {"ok": True}

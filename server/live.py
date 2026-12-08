@@ -21,7 +21,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import ValidationError
 
 from . import config, link
-from .auth import current_user
+from .auth import SCOPES, current_user
 from .db import one, rows, sha
 from .devices import Control, control
 
@@ -133,7 +133,7 @@ async def api_ws(ws: WebSocket):
     if listening:
         link.listeners[user["id"]][ws] = allowed
     await ws.send_json({"event": "hello", "username": user["username"], "listening": listening,
-                        "scopes": user["key"]["scopes"] if user["key"] else list(("read", "control", "manage")),
+                        "scopes": user["key"]["scopes"] if user["key"] else list(SCOPES),
                         **(control_info(user) if can("control") else {})})
     try:
         while True:

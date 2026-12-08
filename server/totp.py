@@ -8,7 +8,7 @@ import segno
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from .auth import Password, browser_user, check_password, check_second_factor, limit, match_step, start_session
+from .auth import Password, browser_user, check_second_factor, limit, match_step, need_password, start_session
 from .db import db, new_hotspot_pass, sha
 
 router = APIRouter(prefix="/api/auth/totp")
@@ -20,12 +20,6 @@ class Code(BaseModel):
 
 class PasswordAndCode(Password, Code):
     pass
-
-
-async def need_password(user: dict, password: str):
-    limit(f"password:{user['id']}", 10, 900)
-    if not await check_password(password, user["pw_hash"]):
-        raise HTTPException(403, "Wrong password")
 
 
 @router.post("/setup")

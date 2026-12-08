@@ -39,7 +39,8 @@ Settings, all in `.env`:
 - `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET`: Cloudflare Turnstile keys for the sign-up, login and forgot-password forms. `.env.example` has Cloudflare's always-pass test keys.
 - `SMTP_*`: outgoing mail for confirmation and reset emails. Without `SMTP_HOST`, emails are printed to the container log instead, which is handy for development.
 
-Put a reverse proxy in front with HTTPS. There's an nginx example in [nginx.example.conf](nginx.example.conf). It must pass `X-Real-IP`, because the login rate limits are per client IP. The server only believes that header from a private or loopback address (your proxy), so keep the proxy on the LAN or the same host. Password resets also delete the account's API keys.
+Put a reverse proxy in front with HTTPS. There's an nginx example in [nginx.example.conf](nginx.example.conf). It must pass `X-Real-IP`, because the login rate limits are per client IP. The server only believes that header from a private or loopback address (your proxy), so keep the proxy on the LAN or the same host.
+The server sends its own security headers, including a Content-Security-Policy that only runs known scripts. Leave Cloudflare's Rocket Loader off, because it rewrites scripts. Restart the server after editing a script inside an HTML page.
 
 Local dev:
 
@@ -62,9 +63,9 @@ Code layout:
 
 ## Accounts
 
-1. Sign up with a username, an email and a password of at least 10 characters. The username is the only name other users see; your email stays private, except to the admin. You can change the username under **Account**, once every 90 days.
-2. Confirm your email with the link we send, and enter your password on that page. The link works for 24 hours.
-3. Use **Forgot password** if you need to reset. Reset links work for 1 hour and log you out everywhere.
+1. Sign up with a username, an email and a password of at least 10 characters. The username is the only name other users see; your email stays private, except to the admin. You can change the username under **Account**, once every 90 days. Names that sound like the people running the site, such as `admin` or `shocky-support`, are reserved for the admin, who can switch to one there.
+2. Confirm your email with the link we send, and enter your password on that page. The link works for 24 hours. A sign-up that isn't confirmed is deleted after about a week.
+3. Use **Forgot password** if you need to reset. Reset links work for 1 hour and log you out everywhere. Your API keys and share links keep working, so delete any you don't trust.
 4. Optional: turn on **two-factor login** under **Account**. Logging in and resetting your password then need a code from an authenticator app, or one of 8 single-use recovery codes. API keys don't need one.
 
 If someone loses both their phone and their recovery codes, check it's really them, then turn it off on the server:
@@ -154,11 +155,10 @@ Each key has a name and its own permissions:
 
 | Permission | Allows |
 |---|---|
-| `read` | `GET /api/state` |
-| `control` | sending commands, within the key's limits |
-| `manage` | adding and removing devices, shockers and share links |
+| `read` | seeing devices, shockers and logs, and live events |
+| `control` | sending commands, within the key's limits, and adding, setting up and removing devices and shockers |
 
-Control limits work like a share link's: which shockers, which types, max intensity and max duration. `stop` is always allowed. Keys can't create other keys, change the account or use the admin pages, so a leaked key can't do more than it was given. Delete a key and it stops working right away. The key list shows when each one was last used.
+Control limits work like a share link's: which shockers, which types, max intensity and max duration. `stop` is always allowed. Keys can't create, change or use share links, create other keys, change the account or use the admin pages, so a leaked key can't do more than it was given. Delete a key and it stops working right away. The key list shows when each one was last used.
 
 The quickest call puts everything in the URL:
 
@@ -177,7 +177,7 @@ curl -X POST https://shocks.example.com/api/control   -H "Authorization: Bearer 
 - `intensity` is 0–100 (default 0). The shockers top out at 99, so 100 does the same as 99.
 - `duration_ms` is 300–30000 (default 1000).
 - Sending a new command to a shocker replaces the one it is currently running.
-- Each account can send 100 commands per 10 seconds, and so can each share link. `stop` doesn't count and is never limited.
+- Each account can send 100 commands per 10 seconds. Each share link can send 10 per 10 seconds and 100 per 10 minutes, all its visitors together. `stop` doesn't count and is never limited.
 
 Errors: 401 bad key · 403 not allowed by the key's permissions or limits · 404 no such shocker · 422 a value out of range · 429 too many commands · 503 the ESP32 is offline. The body is `{"detail": "..."}` with the reason.
 
@@ -228,20 +228,17 @@ All endpoints:
 
 | Method | Path | Permission | Purpose |
 |---|---|---|---|
-| GET | `/api/state` | read | Your devices (with `online`, `latency_ms` and `hotspot_pass`), shockers (with IDs) and share links |
-| GET | `/api/logs?limit=200` | read | Commands sent to your shockers, newest first: source (`web`, `api`, `share`), key or link name, and who (`@username` for an account, or a share-link nickname) |
+| GET | `/api/state` | read | Your devices (with `online`, `latency_ms` and `hotspot_pass`), shockers (with IDs) and share links. A link's `token` is always null for API keys |
+| GET | `/api/logs?limit=200` | read | Commands sent to your shockers, newest first: source (`web`, `api`, `share`), key or link name, and who (`@username` for an account, or a share-link nickname). Add `&via=share&label=<name>` for one source |
 | POST | `/api/control` | control | Send a command (JSON body) |
 | POST | `/api/shockers/{id}/{type}` | control | Send a command (`?intensity=&duration_ms=`) |
-| POST / DELETE | `/api/devices`, `/api/devices/{id}` | manage | Add or remove a device |
-| POST | `/api/devices/{id}/token` | manage | Make a new device token (the old one stops working) |
-| POST | `/api/devices/{id}/pair-code` | manage | Make a pairing code for the setup hotspot (single use, 30 minutes) |
+| POST / DELETE | `/api/devices`, `/api/devices/{id}` | control | Add or remove a device |
+| POST | `/api/devices/{id}/token` | control | Make a new device token (the old one stops working) |
+| POST | `/api/devices/{id}/pair-code` | control | Make a pairing code for the setup hotspot (single use, 30 minutes) |
 | POST | `/api/pair` | none | Used by the device: trades `{"code"}` for its token and hotspot password |
-| POST | `/api/devices/{id}/pin` | manage | Move the live device's TX pin (`{"pin": 5}`, one of the pins it reports; add `"unsafe": true` for its `unsafe` pins) |
+| POST | `/api/devices/{id}/pin` | control | Move the live device's TX pin (`{"pin": 5}`, one of the pins it reports; add `"unsafe": true` for its `unsafe` pins) |
 | GET | `/api/devices/{id}/logs` | read | The device's recent log lines (last 200, kept in memory) |
-| POST / DELETE | `/api/shockers`, `/api/shockers/{id}` | manage | Add or remove a shocker |
-| POST / DELETE | `/api/shares`, `/api/shares/{token}` | manage | Create or revoke a share link |
-| POST | `/api/shares/{token}` | manage | Pause or unpause a share link (`{"disabled": true}`) |
-| PUT | `/api/shares/{token}` | manage | Edit a share link (same body as creating it; the URL stays the same) |
+| POST / DELETE | `/api/shockers`, `/api/shockers/{id}` | control | Add or remove a shocker |
 
 Share links (no auth, limits enforced by the server):
 
@@ -259,6 +256,9 @@ Each link has:
 - a max duration per action
 - an optional cooldown after each action ends, shared by everyone using the link
 - an optional expiry
+- who can use it: anyone with the link, anyone logged in, or one account by username
+
+Usernames aren't suggested or checked, so links can't be used to find out who has an account. Check the spelling. The link stays with that person if they change their username. If nobody has the name yet, it goes to the first account with that name that opens the link.
 
 **Stop** is always allowed. Pausing or revoking a link takes effect immediately. A paused link keeps its URL and settings, so you can unpause it later.
 

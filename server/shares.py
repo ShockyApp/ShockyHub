@@ -1,15 +1,17 @@
-"""Share links: an owner hands out limited control of some shockers. Public endpoints need no login."""
+"""Share links: an owner hands out limited control of some shockers. Managed on the website only, never with an API key.
+Public endpoints need no login, unless the link is limited to accounts."""
 import json
 import math
 import secrets
 import time
+import unicodedata
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import config, link
-from .auth import current_user, limit_commands, requires, shown_name
+from .auth import allow, browser_user, current_user, limit_commands, shown_name
 from .db import db, one, rows
 from .devices import Control, check_limits, log
 
@@ -24,6 +26,8 @@ class NewShare(BaseModel):
     max_duration_ms: int = Field(ge=300, le=config.MAX_DURATION_MS)
     expires_hours: float | None = Field(None, gt=0, le=24 * 365)
     cooldown_s: int = Field(0, ge=0, le=86400, description="Wait after each action ends, shared by everyone using the link")
+    login_only: bool = False
+    username: str = Field("", pattern=r"^(@?[A-Za-z0-9_-]{3,20})?$")  # only this account; empty = no limit
 
 
 class ShareSwitch(BaseModel):
@@ -37,40 +41,47 @@ def owned_shockers(user_id: int, ids: list[int]) -> list[dict]:
                 f"WHERE d.user_id = ? AND s.id IN ({','.join('?' * len(ids))})", user_id, *ids)
 
 
-def share_values(body: NewShare, user: dict) -> tuple:
-    """Checked column values (name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s) for create and edit."""
+COLUMNS = ("name", "shocker_ids", "types", "max_intensity", "max_duration_ms", "expires_at", "cooldown_s", "login_only", "username", "username_id")
+
+
+def share_values(body: NewShare, user: dict, old=None) -> tuple:
+    """Checked values for COLUMNS. old: the link being edited."""
     ids = sorted(set(body.shocker_ids))
     if len(owned_shockers(user["id"], ids)) != len(ids):
         raise HTTPException(404, "No such shocker")
+    username, username_id = body.username.removeprefix("@") or None, None
+    if username and old and old["username"] == username:
+        username_id = old["username_id"]  # still the same person, even if they've been renamed since
+    elif username and (account := one("SELECT id FROM users WHERE username = ? COLLATE NOCASE AND confirmed = 1", username)):
+        username_id = account["id"]  # the answer is the same either way, so this can't be used to look people up
     expires = time.time() + body.expires_hours * 3600 if body.expires_hours else None
     return (body.name, json.dumps(ids), json.dumps(sorted(set(body.types))), body.max_intensity, body.max_duration_ms, expires,
-            body.cooldown_s)
+            body.cooldown_s, body.login_only, username, username_id)
 
 
-@router.post("/shares")
-async def add_share(body: NewShare, user: dict = Depends(requires("manage"))):
+@router.post("/shares", include_in_schema=False)
+async def add_share(body: NewShare, user: dict = Depends(browser_user)):
     values = share_values(body, user)
     if one("SELECT COUNT(*) n FROM shares WHERE user_id = ?", user["id"])["n"] >= config.MAX_SHARES:
         raise HTTPException(400, f"You can have up to {config.MAX_SHARES} share links")
     token = secrets.token_urlsafe(16)
-    db.execute("INSERT INTO shares (name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s, token, user_id) "
-               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (*values, token, user["id"]))
+    db.execute(f"INSERT INTO shares ({', '.join(COLUMNS)}, token, user_id) VALUES ({', '.join('?' * len(COLUMNS))}, ?, ?)",
+               (*values, token, user["id"]))
     return {"token": token}
 
 
-@router.put("/shares/{token}")
-async def edit_share(token: str, body: NewShare, user: dict = Depends(requires("manage"))):
+@router.put("/shares/{token}", include_in_schema=False)
+async def edit_share(token: str, body: NewShare, user: dict = Depends(browser_user)):
     """Change a link's name and limits. The URL stays the same; expires_hours counts from now (null = never)."""
-    values = share_values(body, user)
-    cur = db.execute("UPDATE shares SET name = ?, shocker_ids = ?, types = ?, max_intensity = ?, max_duration_ms = ?, "
-                     "expires_at = ?, cooldown_s = ? WHERE token = ? AND user_id = ?", (*values, token, user["id"]))
-    if not cur.rowcount:
+    old = one("SELECT username, username_id FROM shares WHERE token = ? AND user_id = ?", token, user["id"])
+    if not old:
         raise HTTPException(404, "No such share link")
+    db.execute(f"UPDATE shares SET {', '.join(c + ' = ?' for c in COLUMNS)} WHERE token = ?", (*share_values(body, user, old), token))
     return {"ok": True}
 
 
-@router.post("/shares/{token}")
-async def switch_share(token: str, body: ShareSwitch, user: dict = Depends(requires("manage"))):
+@router.post("/shares/{token}", include_in_schema=False)
+async def switch_share(token: str, body: ShareSwitch, user: dict = Depends(browser_user)):
     """Pause or unpause a link. It keeps its URL and settings."""
     cur = db.execute("UPDATE shares SET disabled = ? WHERE token = ? AND user_id = ?", (body.disabled, token, user["id"]))
     if not cur.rowcount:
@@ -78,20 +89,36 @@ async def switch_share(token: str, body: ShareSwitch, user: dict = Depends(requi
     return {"ok": True}
 
 
-@router.delete("/shares/{token}")
-async def delete_share(token: str, user: dict = Depends(requires("manage"))):
+@router.delete("/shares/{token}", include_in_schema=False)
+async def delete_share(token: str, user: dict = Depends(browser_user)):
     db.execute("DELETE FROM shares WHERE token = ? AND user_id = ?", (token, user["id"]))
     return {"ok": True}
 
 
 # ---- public ----
 
-def load_share(token: str, stopping: bool = False):
+async def visitor(request: Request) -> dict | None:
+    """The account a visitor is logged in with, if any."""
+    try:
+        return await current_user(request, None)
+    except HTTPException:
+        return None
+
+
+def load_share(token: str, user: dict | None, stopping: bool = False):
     s = one("SELECT s.* FROM shares s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND u.disabled = 0", token)
     if not s or (s["expires_at"] and s["expires_at"] < time.time()):
         raise HTTPException(404, "Link not found or expired")
     if s["disabled"] and not stopping:  # stopping is always allowed
         raise HTTPException(403, "This link is paused")
+    if stopping or not (s["login_only"] or s["username"]) or (user and user["id"] == s["user_id"]):
+        return s
+    if not user:
+        raise HTTPException(401, "Log in to use this link")
+    if s["username"] and s["username_id"] is None and (user["username"] or "").lower() == s["username"].lower():
+        db.execute("UPDATE shares SET username_id = ? WHERE token = ?", (user["id"], token))  # they signed up after it was made
+    elif s["username"] and s["username_id"] != user["id"]:
+        raise HTTPException(403, "This link is for a different account")
     return s
 
 
@@ -101,13 +128,33 @@ def wait_s(s) -> float:
 
 
 @router.get("/s/{token}")
-async def share_info(token: str):
-    s = load_share(token)
+async def share_info(token: str, request: Request):
+    s = load_share(token, await visitor(request))
     shockers = owned_shockers(s["user_id"], json.loads(s["shocker_ids"]))
     return {"name": s["name"], "types": json.loads(s["types"]), "max_intensity": s["max_intensity"],
             "max_duration_ms": s["max_duration_ms"], "expires_at": s["expires_at"],
             "cooldown_s": s["cooldown_s"], "wait_s": wait_s(s),
             "shockers": [{"id": x["id"], "name": x["name"], "online": x["device_id"] in link.online} for x in shockers]}
+
+
+def clean_nickname(text: str) -> str:
+    """Any language and emoji, but nothing invisible, text-flipping or piled up, and no @ (that marks real accounts)."""
+    out, marks = "", 2  # marks: accents on the current letter; starts full, so a name can't begin with one
+    for ch in unicodedata.normalize("NFKC", text):  # also turns fancy fonts and full-width letters into plain ones
+        kind = unicodedata.category(ch)
+        if ch.isspace():
+            ch = " "
+        elif (ch in "@\u034f\u115f\u1160\u2800" or kind in ("Cc", "Cf", "Co", "Cs")  # the codes: blanks that count as letters or symbols
+              or kind == "Cn" and not 0x1F000 <= ord(ch) < 0x20000):  # unknown to this Python, but could be a new emoji
+            continue
+        if kind in ("Mn", "Me"):
+            marks += 1
+            if marks > 2:
+                continue
+        else:
+            marks = 2 if ch == " " else 0
+        out += ch
+    return " ".join(out[:32].split())
 
 
 class ShareControl(Control):
@@ -116,7 +163,8 @@ class ShareControl(Control):
 
 @router.post("/s/{token}/control")
 async def share_control(token: str, c: ShareControl, request: Request):
-    s = load_share(token, stopping=c.type == "stop")
+    user = await visitor(request)
+    s = load_share(token, user, stopping=c.type == "stop")
     check_limits(s, c)
     # Re-check ownership at use time, not just at creation
     target = owned_shockers(s["user_id"], [c.shocker_id])
@@ -125,7 +173,7 @@ async def share_control(token: str, c: ShareControl, request: Request):
     if c.type != "stop":
         if wait := wait_s(s):
             raise HTTPException(429, f"Cooling down, wait {math.ceil(wait)} s")
-        limit_commands(f"share:{token}")  # per link, so visitors can't use up the owner's own allowance
+        limit_commands(f"share:{token}", *config.MAX_SHARE_COMMANDS)  # per link, so visitors can't use up the owner's own allowance
         # Claimed before the await, so two presses at once can't both get through
         db.execute("UPDATE shares SET busy_until = ? WHERE token = ?", (time.time() + c.duration_ms / 1000, token))
     try:
@@ -134,10 +182,8 @@ async def share_control(token: str, c: ShareControl, request: Request):
         if c.type != "stop":  # never reached the device, so it doesn't start a cooldown
             db.execute("UPDATE shares SET busy_until = ? WHERE token = ?", (s["busy_until"], token))
         raise
-    try:  # a logged-in visitor is named by their account, which can't be faked like a nickname
-        who = shown_name(await current_user(request, None))
-    except HTTPException:
-        who = None
-    who = who or c.nickname.strip().lstrip("@ ") or None
-    log(s["user_id"], target[0]["name"], c, "share", s["name"], who)
+    # A logged-in visitor is named by their account, which can't be faked like a nickname
+    who = (user and shown_name(user)) or clean_nickname(c.nickname) or None
+    if c.type != "stop" or allow(f"stops:{token}", 10, 60):  # every stop is sent, but a flood of them can't fill the log
+        log(s["user_id"], target[0]["name"], c, "share", s["name"], who)
     return {"ok": True, "wait_s": wait_s(one("SELECT busy_until, cooldown_s FROM shares WHERE token = ?", token) or s)}
