@@ -14,7 +14,8 @@
 <header class="top">
   <span class="wordmark"><img src="/static/logo.svg" alt="">Shocky</span>
   <nav class="tabs" id="tabs"></nav>
-  <button class="quiet push" id="logout">Log out</button>
+  <a class="quiet-link push" href="https://wiki.shocky.app/" target="_blank" rel="noopener">Help</a>
+  <button class="quiet" id="logout">Log out</button>
 </header>
 <main id="app"></main>
 <script>
@@ -28,7 +29,7 @@ const labeled = (label, input, narrow) => h("label", { class: "field" + (narrow 
 const chip = (name, value, label, checked) => h("label", { class: "chip" }, h("input", { type: "checkbox", name, value, checked }), label);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const copyButton = (text, label) => h("button", { type: "button", onclick: (e) => navigator.clipboard.writeText(text).then(() => (e.target.textContent = "Copied")) }, label);
-// TX pin picker, once the live device (firmware 6+) has said which pins it allows
+// TX pin picker, once the live device has said which pins it allows
 const pinControl = (d) => {
   if (!d.info) return null;
   const select = h("select", { onchange: (e) => {
@@ -47,7 +48,7 @@ async function showLog(pre) {
   const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;  // follow new lines unless scrolled up
   pre.textContent = lines.length
     ? lines.map((l) => `${new Date(l.at * 1000).toLocaleTimeString()}  ${l.line}`).join("\n")
-    : "Nothing yet. Devices on firmware 6 or newer send their log here while connected.";
+    : "Nothing yet. Devices send their log here while connected.";
   if (stick) pre.scrollTop = pre.scrollHeight;
 }
 
@@ -134,15 +135,6 @@ let newKey = null;  // shown once, right after it's made
 async function apiSection(s, act) {
   const keys = await api("/api/auth/keys");
   const name = Object.fromEntries(s.shockers.map((x) => [x.id, x.name]));
-  const key = newKey ?? "YOUR_KEY", base = location.origin, id = s.shockers[0]?.id ?? 1;
-  const auth = `-H "Authorization: Bearer ${key}"`;
-  const examples = [
-    [`Vibrate shocker ${id} at 40% for 1.5 seconds`, `curl -X POST ${auth} "${base}/api/shockers/${id}/vibrate?intensity=40&duration_ms=1500"`],
-    ["Stop it", `curl -X POST ${auth} ${base}/api/shockers/${id}/stop`],
-    ["List your devices and shockers, with their IDs and online status", `curl ${auth} ${base}/api/state`],
-    ["The same command as JSON, if your tool prefers a body", `curl -X POST ${auth} -H "Content-Type: application/json" ${base}/api/control ` +
-      `-d '{"shocker_id": ${id}, "type": "vibrate", "intensity": 40, "duration_ms": 1500}'`],
-  ];
   const limits = (k) => !k.scopes.includes("control") ? [] : [
     k.shocker_ids ? k.shocker_ids.map((i) => name[i] ?? "deleted shocker").join(", ") : "all shockers",
     k.types.map(cap).join(", "), `up to ${k.max_intensity}%`, `up to ${k.max_duration_ms / 1000} s`];
@@ -152,7 +144,7 @@ async function apiSection(s, act) {
   return [
     shown ? h("div", { class: "card" },
       h("div", { class: "head" }, h("strong", {}, "Your new key"), copyButton(shown, "Copy key")),
-      h("p", { class: "dim" }, "Copy it now. It won't be shown again, and the examples below use it until you switch tabs."),
+      h("p", { class: "dim" }, "Copy it now. It won't be shown again."),
       h("code", {}, shown)) : null,
 
     keys.length ? h("div", { class: "card table" }, keys.map((k) => h("div", { class: "row" },
@@ -183,21 +175,10 @@ async function apiSection(s, act) {
       h("div", { class: "actions" }, h("button", {}, "Create key")))),
 
     h("div", { class: "card" },
-      h("div", { class: "head" }, h("strong", {}, "How to use it"),
-        h("a", { href: "/api/docs", target: "_blank" }, "Full reference and try it live")),
-      h("p", { class: "dim" }, "Send the key in an Authorization header. Intensity is 0–100, duration_ms is 300–30000, " +
-        "and the type is shock, vibrate, beep or stop. A new command replaces whatever the shocker is doing."),
-      examples.map(([what, cmd]) => h("div", { class: "group" },
-        h("span", {}, what), h("code", {}, cmd), h("div", {}, copyButton(cmd, "Copy")))),
-      s.shockers.length ? h("div", { class: "group" }, h("span", {}, "Your shocker IDs"),
-        h("p", { class: "meta" }, s.shockers.map((x) => `${x.name} = ${x.id}`).join(" · "))) : null,
-      h("div", { class: "group" }, h("span", {}, "Live: one WebSocket for sending commands and seeing everything that happens, as it happens"),
-        h("code", {}, `uvx websocat -H "Authorization: Bearer ${key}" ${base.replace(/^http/, "ws")}/ws/api`),
-        h("p", { class: "dim" }, `Send the same JSON as /api/control (add an "id" to match replies). With read permission you also get ` +
-          `{"event": "command", ...} for every command from any source, share-link nicknames included, and {"event": "device", ...} ` +
-          `when an ESP32 connects or drops.`)),
-      h("p", { class: "dim" }, "Errors: 401 bad key · 403 not allowed by the key's permissions or limits · " +
-        "404 no such shocker · 422 a value out of range · 503 the ESP32 is offline")),
+      h("div", { class: "head" }, h("strong", {}, "Using a key"),
+        h("span", { class: "links" }, h("a", { href: `${WIKI}API`, target: "_blank", rel: "noopener" }, "Guide"),
+          h("a", { href: "/api/docs", target: "_blank" }, "Reference"))),
+      s.shockers.length ? h("p", { class: "meta" }, "Shocker IDs: ", s.shockers.map((x) => `${x.name} = ${x.id}`).join(" · ")) : null),
   ];
 }
 
@@ -400,7 +381,7 @@ async function load() {
           h("summary", {}, "Log"), h("pre", { class: "log", "data-device-log": d.id }, "Loading")),
         h("details", { open: openSetup === d.id || (!d.online && s.devices.length === 1 && !s.shockers.length) },
           h("summary", {}, d.online ? "Set up again over USB" : "Set up over USB"),
-          setupPanel(d, s.firmware, () => { openSetup = null; load(); })),
+          setupPanel(d, () => { openSetup = null; load(); })),
         h("details", { id: `hotspot-${d.id}` }, h("summary", {}, "Set up over Wi-Fi hotspot"),
           hotspotPanel(d))))),
       adder("Add device", h("form", { class: "card", onsubmit: act(async (e) => {

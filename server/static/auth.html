@@ -97,7 +97,7 @@ const a = (href, text) => h("a", { href }, text);
         try { r = await post("/api/auth/login", { email: f.email.value, password: f.password.value, turnstile: cap.value() }); }
         catch (err) { cap.reset(); throw err; }
         if (r.totp) askCode(r.totp); else enter();
-      }, [a("/forgot", "Forgot password"), signupLink, a("/terms", "Terms and privacy")]));
+      }, [a("/forgot", "Forgot password"), signupLink, h("a", { href: WIKI, target: "_blank", rel: "noopener" }, "Getting started"), a("/terms", "Terms and privacy")]));
   } else if (mode === "register") {
     if (!cfg.registration_open && !token) return done("Sign-ups are closed", "Ask the person running this server for an invite");
     app.replaceChildren(form("Create an account", [

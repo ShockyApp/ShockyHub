@@ -118,7 +118,7 @@ function hotspotPanel(device) {
   return h("div", { class: "setup" },
     h("ol", { class: "dim" },
       h("li", {}, "Make a pairing code below."),
-      h("li", {}, "On your phone, join the device's Wi-Fi hotspot, named Shocky- and four characters (ShockyHub- on older firmware). ",
+      h("li", {}, "On your phone, join the device's Wi-Fi hotspot, named Shocky- and four characters. ",
         "A new device's hotspot is open. A device that was set up before opens it after 5 minutes without Wi-Fi, with the password ",
         h("code", {}, device.hotspot_pass), "."),
       h("li", {}, "The setup page opens by itself, or go to 10.1.1.1. Pick your Wi-Fi, enter the server ",
@@ -128,8 +128,11 @@ function hotspotPanel(device) {
     h("div", {}, make), out);
 }
 
+// Firmware builds, one folder per version, and versions.json listing them newest first (published by the firmware repo's release workflow)
+const FIRMWARE = "https://fw.shocky.app/";
+
 // The wizard for one device. onOnline() runs once the device connects to the server.
-function setupPanel(device, hasFirmware, onOnline) {
+function setupPanel(device, onOnline) {
   const toHotspot = (text) => h("a", { href: "#devices", onclick: (e) => {
     e.preventDefault();
     const panel = document.getElementById(`hotspot-${device.id}`);
@@ -225,14 +228,21 @@ function setupPanel(device, hasFirmware, onOnline) {
     } finally { if (link) saveBtn.disabled = false; }
   });
 
+  const flashBtn = h("button", { slot: "activate", type: "button", disabled: true,
+    onclick: () => { onFlashed = afterFlash; flashDialogs.observe(document.body, { childList: true }); } }, "Flash firmware");
+  const installer = h("esp-web-install-button", {}, flashBtn);
+  const version = h("select", { name: "version", disabled: true }, h("option", {}, "Loading"));
+  fetch(`${FIRMWARE}versions.json`).then((r) => (r.ok ? r.json() : Promise.reject())).then((versions) => {
+    version.replaceChildren(...versions.map((v, i) => h("option", { value: v }, i ? v : `${v} (latest)`)));
+    version.onchange = () => installer.setAttribute("manifest", `${FIRMWARE}${version.value}/manifest.json`);
+    version.onchange();
+    version.disabled = flashBtn.disabled = false;
+  }).catch(() => version.replaceChildren(h("option", {}, "Couldn't load versions")));
+
   // Steps 1-2 until the board answers, then they fold to a ✓ and step 3 opens
   const flash = step(1, "Flash the firmware",
     h("p", { class: "dim" }, "Plug the ESP32 in by USB. Skip this if it already runs Shocky firmware."),
-    hasFirmware
-      ? h("div", {}, h("esp-web-install-button", { manifest: "/firmware/manifest.json" },
-          h("button", { slot: "activate", type: "button",
-            onclick: () => { onFlashed = afterFlash; flashDialogs.observe(document.body, { childList: true }); } }, "Flash firmware")))
-      : h("p", { class: "dim" }, "This server has no firmware build. Run it from the Docker image."));
+    h("div", { class: "fields" }, h("label", { class: "field narrow" }, h("span", {}, "Version"), version), installer));
   const hello = step(2, "Connect",
     h("p", { class: "dim" }, "This happens by itself after flashing. If it doesn't, or you skipped flashing, connect here."),
     h("div", {}, h("button", { type: "button", onclick: run(() => connect()) }, "Connect to ESP32")),
@@ -264,7 +274,7 @@ function setupPanel(device, hasFirmware, onOnline) {
     flash, hello, settings, status);
 }
 
-// Fills a TX pin <select>. The "I know what I'm doing" switch adds the pins the firmware (9+) calls unsafe.
+// Fills a TX pin <select>. The "I know what I'm doing" switch adds the pins the firmware calls unsafe.
 function expertPins(select) {
   const box = h("input", { type: "checkbox" });
   const note = h("p", { class: "dim", hidden: true }, "These can stop the ESP32 starting or cut off USB. If it won't start, unplug the transmitter's " +

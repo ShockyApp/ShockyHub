@@ -1,14 +1,13 @@
 """All settings come from environment variables (see .env.example)."""
 import os
-from pathlib import Path
 
 
 def _flag(name: str, default: str) -> bool:
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
+VERSION = os.environ.get("SHOCKY_VERSION", "dev")  # the git tag, set by the Docker build
 DB_PATH = os.environ.get("DB_PATH", "data/shock.db")
-FIRMWARE_DIR = Path(os.environ.get("FIRMWARE_DIR", "firmware/build"))  # filled by the Docker build
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000").rstrip("/")  # used in emailed links, never the Host header
 SECURE_COOKIES = BASE_URL.startswith("https://")
 

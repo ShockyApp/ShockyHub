@@ -16,7 +16,7 @@ router = APIRouter()
 online: dict[int, WebSocket] = {}  # device_id -> live socket
 latency: dict[int, int] = {}  # device_id -> last ping round trip in ms
 info: dict[int, dict] = {}  # device_id -> {fw, chip, pin, pins} as the connected device reported it
-# device_id -> {ip, secret} for local control (firmware 10+): apps on the device's network send commands straight to it,
+# device_id -> {ip, secret} for local control: apps on the device's network send commands straight to it,
 # with tickets signed by this secret (see live.py). New for every connection, and whenever access is taken away.
 local: dict[int, dict] = {}
 # device_id -> its recent log lines. Memory only: survives the device dropping, not a server restart.
@@ -115,18 +115,18 @@ async def device_ws(ws: WebSocket):
                 continue  # replaced by a newer connection
             with suppress(ValueError, TypeError, AttributeError, KeyError):
                 msg = json.loads(msg)
-                if "pong" in msg:  # firmware 5+: our ping echoed back
+                if "pong" in msg:  # our ping echoed back
                     latency[device_id] = max(0, _now_ms() - int(msg["pong"]))
-                elif "log" in msg:  # firmware 6+: each log line
+                elif "log" in msg:  # each log line
                     logs[device_id].append({"at": time.time(), "line": str(msg["log"])[:300]})
-                elif isinstance(msg.get("info"), dict):  # firmware 6+: chip, TX pin and the pins it allows
+                elif isinstance(msg.get("info"), dict):  # chip, TX pin and the pins it allows
                     i = msg["info"]
                     info[device_id] = {"fw": str(i.get("fw", ""))[:16], "chip": str(i.get("chip", ""))[:32],
                                        "pin": int(i["pin"]), "pins": [int(p) for p in i.get("pins", [])][:64],
-                                       "unsafe": [int(p) for p in i.get("unsafe", [])][:64]}  # firmware 9+
-                    if device_id not in local and "ip" in i and (ip := ipaddress.IPv4Address(i["ip"])).is_private:  # firmware 10+
+                                       "unsafe": [int(p) for p in i.get("unsafe", [])][:64]}
+                    if device_id not in local and "ip" in i and (ip := ipaddress.IPv4Address(i["ip"])).is_private:
                         await new_secret(device_id, ws, str(ip))
-                elif "ran" in msg:  # firmware 10+: a local command, for the log and live events
+                elif "ran" in msg:  # a local command, for the log and live events
                     from .devices import log_local  # here, not at the top: devices imports link
                     log_local(row["user_id"], device_id, *map(int, msg["ran"]))
     except WebSocketDisconnect:
@@ -146,7 +146,7 @@ def _now_ms() -> int:
 
 
 async def _ping(ws: WebSocket):
-    """Round-trip timer for the UI's latency readout; older firmware ignores these."""
+    """Round-trip timer for the UI's latency readout."""
     with suppress(Exception):
         while True:
             await ws.send_json({"ping": _now_ms()})

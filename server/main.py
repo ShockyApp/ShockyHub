@@ -35,22 +35,20 @@ app = FastAPI(
                 "Keys can only do what their permissions (read, control) and limits allow; "
                 "`stop` is always allowed.\n\n**Live API:** `wss://<this host>/ws/api` (WebSocket, not listed below). "
                 "Authenticate with the Bearer header or `{\"auth\": \"<key>\"}` as the first message, send `/api/control` bodies "
-                "(optional `id` is echoed), and with `read` receive `command` and `device` events live. See the README.")
+                "(optional `id` is echoed), and with `read` receive `command` and `device` events live. Full guide: https://wiki.shocky.app/API")
 for module in (devices, shares, link, live):
     app.include_router(module.router)
 for module in (auth, totp, admin):  # browser-only, keep them out of the API docs
     app.include_router(module.router, include_in_schema=False)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
-if config.FIRMWARE_DIR.is_dir():
-    app.mount("/firmware", StaticFiles(directory=config.FIRMWARE_DIR), name="firmware")
 
 
 # Pages' inline scripts are allowed by hash, read once at startup: restart the server after editing one.
 # read_text turns CRLF into LF, like browsers do before hashing.
 INLINE = " ".join(sorted({f"'sha256-{base64.b64encode(hashlib.sha256(js.encode()).digest()).decode()}'"
                           for f in STATIC.glob("*.html") for js in re.findall(r"<script>(.*?)</script>", f.read_text("utf-8"), re.S)}))
-# The unpkg path must match the version in app.html
-CSP = ("default-src 'self'; script-src {}; style-src 'self' 'unsafe-inline'{}; img-src 'self' data:{}; "
+# The unpkg path must match the version in app.html. connect-src: the flasher downloads firmware from fw.shocky.app
+CSP = ("default-src 'self'; connect-src 'self' https://fw.shocky.app; script-src {}; style-src 'self' 'unsafe-inline'{}; img-src 'self' data:{}; "
        "frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 PAGE_CSP = CSP.format(f"'self' {INLINE} https://unpkg.com/esp-web-tools@10.5.2/ https://challenges.cloudflare.com", "", "")
 DOCS_CSP = CSP.format("'self' 'unsafe-inline' https://cdn.jsdelivr.net", " https://cdn.jsdelivr.net", " https://fastapi.tiangolo.com")
@@ -73,6 +71,11 @@ def page(name: str):
     async def handler():
         return FileResponse(STATIC / name)
     return handler
+
+
+@app.get("/api/version", include_in_schema=False)
+async def version():
+    return {"version": config.VERSION}
 
 
 app.get("/")(page("app.html"))

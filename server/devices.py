@@ -43,7 +43,7 @@ async def state(user: dict = Depends(requires("read"))):
     for d in devices:
         d["online"] = d["id"] in link.online
         d["latency_ms"] = link.latency.get(d["id"])
-        d["info"] = link.info.get(d["id"])  # fw, chip, pin, pins; None while offline or on firmware before 6
+        d["info"] = link.info.get(d["id"])  # fw, chip, pin, pins; None while offline
     shockers = rows("SELECT s.* FROM shockers s JOIN devices d ON d.id = s.device_id "
                     "WHERE d.user_id = ? ORDER BY s.id", user["id"])
     shares = rows("SELECT token, name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s, disabled, login_only, username "
@@ -52,7 +52,7 @@ async def state(user: dict = Depends(requires("read"))):
         s["shocker_ids"], s["types"] = json.loads(s["shocker_ids"]), json.loads(s["types"])
         if user["key"]:  # the token is all it takes to use a link, and a key mustn't get past its own limits that way
             s["token"] = None
-    return {"devices": devices, "shockers": shockers, "shares": shares, "firmware": config.FIRMWARE_DIR.is_dir()}
+    return {"devices": devices, "shockers": shockers, "shares": shares}
 
 
 @router.post("/devices")
@@ -125,7 +125,7 @@ async def set_pin(device_id: int, body: Pin, user: dict = Depends(requires("cont
     own_device(device_id, user)
     ws, info = link.online.get(device_id), link.info.get(device_id)
     if not ws or not info:
-        raise HTTPException(503, "Device offline, or its firmware is too old to change the pin remotely")
+        raise HTTPException(503, "Device offline")
     if body.pin not in info["pins"] + (info["unsafe"] if body.unsafe else []):
         raise HTTPException(400, f"GPIO {body.pin} isn't a safe output pin on the {info['chip']}")
     try:
@@ -137,7 +137,7 @@ async def set_pin(device_id: int, body: Pin, user: dict = Depends(requires("cont
 
 @router.get("/devices/{device_id}/logs")
 async def device_logs(device_id: int, user: dict = Depends(requires("read"))):
-    """The device's recent log lines, oldest first (firmware 6+; kept in memory, cleared by a server restart)."""
+    """The device's recent log lines, oldest first (kept in memory, cleared by a server restart)."""
     own_device(device_id, user)
     return list(link.logs.get(device_id, []))
 

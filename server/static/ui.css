@@ -226,6 +226,7 @@ a:hover { color: var(--text); }
 .legal h2 { font-size: 15px; font-weight: 500; margin: 8px 0 0; }
 .legal ul { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
 .captcha:empty { display: none; }
+footer.site { margin-top: 48px; text-align: center; font-size: 13px; color: var(--muted); }
 
 @media (max-width: 520px) {
   body { padding: 24px 16px 48px; }

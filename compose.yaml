@@ -1,6 +1,7 @@
 services:
   shocky:
-    build: .
+    image: ghcr.io/shockyapp/shockyhub:latest
+    build: .  # only used by `docker compose build`, for running local changes
     restart: unless-stopped
     ports:
       - "${PORT:-8000}:8000"

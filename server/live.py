@@ -65,7 +65,7 @@ def allowed_shockers(user: dict) -> list[dict]:
 
 
 def local_info(user: dict) -> dict:
-    """Each device's latency and, for firmware 10+, its local address and a ticket per shocker. The ticket holds the API
+    """Each device's latency and its local address and a ticket per shocker. The ticket holds the API
     key's limits and is only good with its signing key, so the device can enforce them by itself (see main.cpp)."""
     devices, key = {}, user["key"]
     for s in allowed_shockers(user):

@@ -158,13 +158,13 @@ def test_accounts_and_isolation():
             assert d["online"] and 0 <= d["latency_ms"] < 5000
 
             # device reports its pins and log lines; the owner sees them and can move the TX pin
-            ws.send_json({"info": {"fw": "6", "chip": "ESP32-C3", "pin": 4, "pins": [0, 1, 3, 4, 5], "unsafe": [2, 8]}})
+            ws.send_json({"info": {"fw": "0.1.10", "chip": "ESP32-C3", "pin": 4, "pins": [0, 1, 3, 4, 5], "unsafe": [2, 8]}})
             ws.send_json({"log": "[3s] Wi-Fi connected"})
             for _ in range(50):
                 d = c.get("/api/state", headers=A).json()["devices"][0]
                 if d["info"] and c.get(f"/api/devices/{dev}/logs", headers=A).json():
                     break
-            assert d["info"] == {"fw": "6", "chip": "ESP32-C3", "pin": 4, "pins": [0, 1, 3, 4, 5], "unsafe": [2, 8]}
+            assert d["info"] == {"fw": "0.1.10", "chip": "ESP32-C3", "pin": 4, "pins": [0, 1, 3, 4, 5], "unsafe": [2, 8]}
             assert c.get(f"/api/devices/{dev}/logs", headers=A).json()[-1]["line"] == "[3s] Wi-Fi connected"
             assert c.get(f"/api/devices/{dev}/logs", headers=B).status_code == 404
             assert c.post(f"/api/devices/{dev}/pin", json={"pin": 5}, headers=B).status_code == 404
@@ -871,7 +871,7 @@ def test_local_control():
             with c.websocket_connect("/ws/device", headers=bearer(dtoken)) as esp:
                 esp.receive_json()  # ping
                 assert api.receive_json()["event"] == "device"
-                board = {"fw": "10", "chip": "ESP32", "pin": 4, "pins": [4]}
+                board = {"fw": "0.1.10", "chip": "ESP32", "pin": 4, "pins": [4]}
                 esp.send_json({"info": {**board, "ip": "8.8.8.8"}})  # not a local address: ignored
                 esp.send_json({"info": {**board, "ip": "192.168.1.9"}})
                 secret = bytes(esp.receive_json()["local_key"])
@@ -901,3 +901,8 @@ def test_local_control():
                 assert tickets(api)["devices"][0]["tickets"][0]["key"] != t["key"]
             assert api.receive_json()["online"] is False
             assert tickets(api)["devices"][0]["tickets"] == []
+
+
+def test_version():
+    with TestClient(app) as c:
+        assert c.get("/api/version").json() == {"version": config.VERSION}

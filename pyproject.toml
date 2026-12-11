@@ -1,6 +1,6 @@
 [project]
 name = "shocky"
-version = "0.1.1"
+version = "0"  # unused: the git tag (v0.1.2) is the version, and names the Docker image
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.165.2",

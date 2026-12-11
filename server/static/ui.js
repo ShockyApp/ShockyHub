@@ -23,6 +23,12 @@ async function request(path, opts = {}, headers = {}) {
   return data;
 }
 
+const WIKI = "https://wiki.shocky.app/";
+
+// Every page ends with a link to the wiki and the version this server runs
+addEventListener("DOMContentLoaded", () => request("/api/version").catch(() => ({ version: "?" })).then(({ version }) =>
+  document.body.append(h("footer", { class: "site" }, h("a", { href: WIKI, target: "_blank", rel: "noopener" }, "Help"), ` · Shocky ${version}`))));
+
 const cap = (s) => s[0].toUpperCase() + s.slice(1);
 const when = (unix) => new Date(unix * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 
