@@ -34,8 +34,8 @@ const when = (unix) => new Date(unix * 1000).toLocaleString(undefined, { dateSty
 
 // One instrument readout: label, big figure with unit, slider underneath. Returns {el, value}.
 // The slider covers 0..max in `slide` steps. The figure is also a number field: click it and type any multiple of `step`.
-// Both are clamped to min..limit; the part of the slider past the limit is hatched (see .track in ui.css).
-function readout(kind, label, unit, { min, max, limit, step, slide, value }, format) {
+// Both are clamped to min..limit.
+function readout(kind, label, unit, { min, max, limit, step, slide, value }, format, shared) {
   const hi = +(Math.floor(limit / step + 1e-9) * step).toFixed(1);  // highest step not over the limit
   const unitName = unit === "%" ? "percent" : "seconds";
   const input = h("input", { type: "range", min: 0, max, step: slide, "aria-label": label });
@@ -44,6 +44,7 @@ function readout(kind, label, unit, { min, max, limit, step, slide, value }, for
   const set = (v) => {
     value = +Math.min(hi, Math.max(min, Math.round(v / step) * step)).toFixed(1);
     input.value = value;  // the thumb rests on the nearest slider step; `value` is what gets sent
+    if (shared && hi < max) input.style.setProperty("--position", input.valueAsNumber / max);
     input.setAttribute("aria-valuetext", `${format(value)} ${unitName}`);
   };
   const show = () => (figure.value = format(value));
@@ -51,14 +52,23 @@ function readout(kind, label, unit, { min, max, limit, step, slide, value }, for
   show();
   input.addEventListener("input", () => { set(+input.value); show(); });
   figure.addEventListener("input", () => { if (figure.value !== "") set(+figure.value); });
-  figure.addEventListener("change", show);  // on Enter/blur, show what will be sent
+  figure.addEventListener("blur", show);  // on Enter/blur, show what will be sent
   figure.addEventListener("focus", () => figure.select());
   figure.addEventListener("keydown", (e) => e.key === "Enter" && figure.blur());
+  const ceiling = shared ? `Max ${format(hi)}${unit === "%" ? "%" : " s"}` : null;
+  if (shared) {
+    input.setAttribute("aria-description", ceiling);
+    figure.setAttribute("aria-description", ceiling);
+  }
   const el = h("div", { class: "readout " + kind },
-    h("span", { class: "label" }, label),
+    h("span", { class: "label" }, label, shared ? h("span", { class: "limit" }, ceiling) : null),
     h("output", {}, figure, h("small", {}, unit)),
-    limit >= max ? input : h("span", { class: "track", style: `--rest: ${(max - limit) / max}` }, input));
+    shared && hi < max ? h("div", { class: "limited", style: `--ceiling: ${hi / max}` }, input) : input);
   return { el, get value() { return value; } };
+}
+
+function connectionBadge(id, online) {
+  return h("span", { class: "dot" + (online ? " on" : ""), "data-device": id }, online ? "Online" : "Offline");
 }
 
 // Control card for one shocker. limits = {types, max_intensity, max_duration_ms}; send(body) does the POST.
@@ -67,9 +77,9 @@ function controlCard(shocker, limits, send, extra) {
   const status = h("span", { class: "status", role: "status" });
   // Full scales match the server's caps (intensity 0-100, duration 0.3-30 s)
   const intensity = readout("intensity", "Intensity", "%",
-    { min: 0, max: 100, limit: limits.max_intensity, step: 1, slide: 1, value: 25 }, (v) => v);
+    { min: 0, max: 100, limit: limits.max_intensity, step: 1, slide: 1, value: 25 }, (v) => v, !extra);
   const duration = readout("duration", "Duration", "s",
-    { min: 0.3, max: 30, limit: limits.max_duration_ms / 1000, step: 0.1, slide: 0.5, value: 1 }, (v) => v.toFixed(1));
+    { min: 0.3, max: 30, limit: limits.max_duration_ms / 1000, step: 0.1, slide: 0.5, value: 1 }, (v) => v.toFixed(1), !extra);
 
   // Active state: the pressed button stays ringed, a meter drains under the readouts and the status counts down.
   // Timed in the browser from the server's OK; the ESP32 itself stops on its own timer (and on disconnect).
@@ -125,10 +135,10 @@ function controlCard(shocker, limits, send, extra) {
   const buttons = ["shock", "vibrate", "beep"].filter((t) => limits.types.includes(t))
     .map((t) => h("button", { class: t, "data-type": t, onclick: () => go(t) }, cap(t)));
 
-  const card = h("div", { class: "card" },
+  const card = h("div", { class: "card controller" },
     h("div", { class: "head" },
-      h("span", { class: "dot" + (shocker.online ? " on" : ""), title: shocker.online ? "Device online" : "Device offline", "data-device": shocker.device_id }),
-      h("strong", {}, shocker.name), extra),
+      h("div", { class: "identity" }, h("strong", {}, shocker.name), extra?.[0]),
+      connectionBadge(shocker.device_id, shocker.online), extra?.[1]),
     h("div", { class: "readouts" },
       intensity.el, duration.el, meter),
     h("div", { class: "actions" }, buttons, status,

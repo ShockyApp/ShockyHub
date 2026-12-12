@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import ipaddress
 import json
-import math
 import re
 import secrets
 import time
@@ -19,7 +18,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from . import config, link, mail
-from .db import db, one, rows, sha
+from .db import db, looks, one, rows, sha
 
 router = APIRouter(prefix="/api/auth")
 SESSION_SECONDS = 30 * 86400
@@ -224,13 +223,16 @@ async def end_account(user_id: int):
 
 
 async def erase_account(user_id: int):
-    """Delete a user and everything about them, including what the database's cascade can't reach."""
+    """Delete the account and retire its confirmed username in the same transaction."""
     await end_account(user_id)
     for d in rows("SELECT id FROM devices WHERE user_id = ?", user_id):
         link.logs.pop(d["id"], None)
-    # their name in the logs of people whose share links they used
-    db.execute("UPDATE logs SET who = 'Deleted user' WHERE who = (SELECT '@' || username FROM users WHERE id = ?)", (user_id,))
-    db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        deleted = one("DELETE FROM users WHERE id = ? RETURNING confirmed, username", user_id)
+        if deleted and deleted["confirmed"] and deleted["username"]:
+            db.execute("INSERT OR IGNORE INTO retired_usernames VALUES (?)", (sha(looks(deleted["username"])),))
+            db.execute("UPDATE logs SET who = 'Deleted user' WHERE who = ?", (shown_name(deleted),))
 
 
 # ---- emailed one-time links (token goes in the URL fragment, so it never reaches server logs) ----
@@ -352,20 +354,21 @@ def is_reserved(name: str) -> bool:
     return bool(RESERVED.fullmatch(plain) or RESERVED.fullmatch(plain.replace("-", "")))
 
 
-def free_username(name: str, user_id: int = 0, admin: bool = False) -> str:
+def free_username(name: str, *, admin: bool = False) -> str:
     """Check a wanted username. Unconfirmed accounts can't hold one: they give it up here and choose again if they ever confirm."""
     name = name.strip()
     if not re.fullmatch(r"(?=.*[A-Za-z0-9])[A-Za-z0-9_-]{3,20}", name):
         raise HTTPException(400, "Use 3 to 20 letters, numbers, - or _ for your username, with at least one letter or number")
     if is_reserved(name) and not admin:
         raise HTTPException(400, "That username is reserved. Choose another")
-    if one("SELECT 1 FROM users WHERE looks(username) = looks(?) AND confirmed = 1 AND id != ?", name, user_id):
+    if (one("SELECT 1 FROM retired_usernames WHERE name_hash = ?", sha(looks(name)))
+            or one("SELECT 1 FROM users WHERE looks(username) = looks(?) AND confirmed = 1", name)):
         raise HTTPException(409, "That username is taken, or looks too much like one that is")
     db.execute("UPDATE users SET username = NULL WHERE looks(username) = looks(?) AND confirmed = 0", (name,))
     return name
 
 
-def activate(user_id: int):
+def activate(user_id: int, *, via_reset: bool = False):
     """Confirm an account, using up the invite it signed up with."""
     user = one("SELECT confirmed, invite FROM users WHERE id = ?", user_id)
     if user["confirmed"]:
@@ -373,6 +376,9 @@ def activate(user_id: int):
     if user["invite"] and not db.execute("DELETE FROM invites WHERE token_hash = ?", (user["invite"],)).rowcount \
             and not config.REGISTRATION_OPEN:
         raise HTTPException(403, "Your invite was cancelled, has expired or was already used. Ask for a new one")
+    # A reset proves inbox access, but not who picked the original sign-up name.
+    if via_reset:
+        db.execute("UPDATE users SET username = NULL WHERE id = ?", (user_id,))
     db.execute("UPDATE users SET confirmed = 1, invite = NULL WHERE id = ?", (user_id,))
 
 
@@ -400,7 +406,8 @@ async def register(body: SignUp, request: Request):
                     f"Someone tried to create an account with this email, but you already have one.\n\n"
                     f"Log in: {config.BASE_URL}/login\nForgot your password? {config.BASE_URL}/forgot")
     elif user:  # unconfirmed: never take this password (it may not be the owner's); the inbox owner sets one instead
-        db.execute("UPDATE users SET username = ?, invite = ? WHERE id = ?", (username, invite, user["id"]))
+        # A second sign-up can't choose a permanent name for the inbox owner.
+        db.execute("UPDATE users SET username = NULL, invite = ? WHERE id = ?", (invite, user["id"]))
         send_capped(email, "Finish creating your Shocky account", lambda:
                     f"Set your password to finish creating your account:\n\n{make_link(user['id'], 'reset', 1)}\n\n"
                     "The link works for 1 hour. If you didn't sign up, ignore this email.")
@@ -489,7 +496,7 @@ async def reset(body: NewPassword, response: Response):
     if one("SELECT totp_last FROM users WHERE id = ?", user_id)["totp_last"] is not None and not body.code:
         return {"ok": False, "totp": True}
     check_second_factor(user_id, body.code)  # else access to the inbox alone would get around two-factor login
-    activate(user_id)
+    activate(user_id, via_reset=True)
     use_link(body.token, "reset")
     db.execute("UPDATE users SET pw_hash = ? WHERE id = ?", (await hash_password(body.password), user_id))
     db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))  # log out everywhere else
@@ -504,12 +511,7 @@ async def me(user: dict = Depends(current_user)):
     key = user["key"] and {"name": user["key"]["name"], "scopes": user["key"]["scopes"]}
     # no email for API keys: apps and the people behind them don't need it
     return {"username": user["username"], "email": None if key else user["email"], "is_admin": is_admin(user), "key": key,
-            "username_locked_until": username_locked_until(user), "totp": user["totp_last"] is not None}
-
-
-def username_locked_until(user) -> float | None:
-    until = (user["username_changed_at"] or 0) + config.USERNAME_DAYS * 86400
-    return until if until > time.time() else None
+            "totp": user["totp_last"] is not None}
 
 
 class Username(BaseModel):
@@ -519,15 +521,13 @@ class Username(BaseModel):
 @router.post("/username")
 async def set_username(body: Username, user: dict = Depends(browser_user)):
     limit(f"username:{user['id']}", 20, 3600)
-    if body.username.strip() == user["username"]:  # before the checks: older names may not pass them
-        return {"ok": True}
-    name = free_username(body.username, user["id"], is_admin(user))
-    if until := username_locked_until(user):
-        raise HTTPException(403, f"You can change your username again in {math.ceil((until - time.time()) / 86400)} days")
-    db.execute("UPDATE users SET username = ?, username_changed_at = ? WHERE id = ?",
-               (name, time.time() if user["username"] else None, user["id"]))
-    if old := shown_name(user):  # rename in logs too, so the old name can't point at whoever takes it next
-        db.execute("UPDATE logs SET who = ? WHERE who = ?", ("@" + name, old))
+    if user["username"] is not None:
+        if body.username.strip() == user["username"]:
+            return {"ok": True}  # safe retry of the original submission
+        raise HTTPException(403, "Usernames are permanent and can’t be changed.")
+    name = free_username(body.username, admin=is_admin(user))
+    if not db.execute("UPDATE users SET username = ? WHERE id = ? AND username IS NULL", (name, user["id"])).rowcount:
+        raise HTTPException(403, "This account already has a username.")
     return {"ok": True}
 
 

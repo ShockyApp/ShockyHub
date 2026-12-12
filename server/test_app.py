@@ -47,9 +47,9 @@ def details(email: str, **kw) -> dict:
     return {"email": email, "password": PW, "username": re.sub(r"[^A-Za-z0-9]", "-", email.lower().replace("admin", "boss"))[:20], **kw}
 
 
-def signup(c: TestClient, email: str) -> str:
+def signup(c: TestClient, email: str, **kw) -> str:
     """Register + confirm (which logs in) + make a full API key. Returns the key."""
-    assert c.post("/api/auth/register", json=details(email)).status_code == 200
+    assert c.post("/api/auth/register", json=details(email, **kw)).status_code == 200
     assert c.post("/api/auth/confirm", json={"token": link_token("confirm", email), "password": PW}).status_code == 200
     return make_key(c)
 
@@ -76,7 +76,7 @@ def test_accounts_and_isolation():
         assert c.post("/api/auth/confirm", json={"token": token, "password": PW}).status_code == 200
         assert c.post("/api/auth/confirm", json={"token": token, "password": PW}).status_code == 400  # single use
         assert c.get("/api/auth/me").json() == {"username": "boss-example-com", "email": "admin@example.com", "is_admin": True, "key": None,
-                                                 "username_locked_until": None, "totp": False}
+                                                 "totp": False}
         key_a = make_key(c)
 
         # login / logout
@@ -94,14 +94,17 @@ def test_accounts_and_isolation():
         auth._hits.clear()  # past the per-IP sign-up limit by now
         # re-registering an unconfirmed email never takes the new password; the inbox owner gets a set-password link
         c.post("/api/auth/register", json=details("u@example.com"))
-        c.post("/api/auth/register", json=details("u@example.com", password="attacker password"))
+        c.post("/api/auth/register", json=details("u@example.com", password="attacker password", username="unwanted"))
         assert c.post("/api/auth/login", json={"email": "u@example.com", "password": "attacker password"}).status_code == 401
         assert c.post("/api/auth/reset", json={"token": link_token("reset", "u@example.com"),
                                                "password": "owner password"}).status_code == 200
         assert c.get("/api/auth/me").json()["email"] == "u@example.com"
+        assert c.get("/api/auth/me").json()["username"] is None
+        assert c.post("/api/auth/username", json={"username": "chosen-once"}).status_code == 200
+        assert c.post("/api/auth/username", json={"username": "replacement"}).status_code == 403
         c.post("/api/auth/login", json={"email": "admin@example.com", "password": PW})
 
-        key_b = signup(c, "b@example.com")
+        key_b = signup(c, "b@example.com", username="Bea")
         A, B = bearer(key_a), bearer(key_b)
 
         owner = TestClient(app)  # A's browser; c is B's
@@ -232,14 +235,10 @@ def test_accounts_and_isolation():
             assert c.post(url, json={**vib, "nickname": "fake"}).status_code == 200
             ws.receive_json()
             assert anon.post(url, json={**vib, "nickname": "x" * 33}).status_code == 422
-            # usernames: unique whatever the case, and a rename also renames you in other people's logs
+            # A rejected rename leaves the original account name in the logs.
             name = lambda n, **kw: c.post("/api/auth/username", json={"username": n}, **kw).status_code  # noqa: E731
-            assert [name("no spaces"), name("ab"), name("bee", headers=B), name("Bea")] == [400, 400, 403, 200]
-            assert [name("Bea"), name("other")] == [200, 403]  # changed once already; saving the same name is fine
-            assert c.get("/api/auth/me").json()["username_locked_until"] > time.time() + 89 * 86400
-            db.execute("UPDATE users SET username_changed_at = ? WHERE username = 'Bea'", (time.time() - 91 * 86400,))
-            assert name("BOSS-example-com") == 409
-            assert c.get("/api/auth/me").json()["username_locked_until"] is None  # a taken name doesn't use up the change
+            assert [name("bee", headers=B), name("Bea"), name("bea"), name("other")] == [403, 200, 403, 403]
+            assert c.get("/api/auth/me").json()["username"] == "Bea"
             assert c.get("/api/auth/me", headers=B).json()["email"] is None
             log = c.get("/api/logs", headers=A).json()
             assert "@example.com" not in str(log)
@@ -308,6 +307,8 @@ def test_accounts_and_isolation():
         c.post("/api/auth/forgot", json={"email": "admin@example.com"})
         assert c.post("/api/auth/reset", json={"token": link_token("reset", "admin@example.com"),
                                                "password": "a whole new password"}).status_code == 200
+        assert c.get("/api/auth/me").json()["username"] == "boss-example-com"
+        assert c.post("/api/auth/username", json={"username": "newadminname"}).status_code == 403
         assert c.post("/api/auth/login", json={"email": "admin@example.com", "password": PW}).status_code == 401
         assert c.get("/api/state", headers=A).status_code == 200  # API keys and share links keep working
         assert owner.get("/api/state").status_code == 401
@@ -363,13 +364,46 @@ def test_keys_cannot_touch_share_links():
                                         c.post(url, json={"disabled": True}, headers=key), c.delete(url, headers=key))] == [403] * 4
 
 
+def test_share_username_list():
+    with TestClient(app) as owner:
+        signup(owner, "listowner@example.com")
+        first, second, other, guest = [TestClient(app) for _ in range(4)]
+        for client, name in [(first, "alice"), (second, "bob"), (other, "eve")]:
+            signup(client, f"list{name}@example.com", username=name)
+        _, _, body = new_shocker(owner)
+        for invalid in [[], [""], ["alice", "bad name"], ["@@alice"]]:
+            assert owner.post("/api/shares", json={**body, "usernames": invalid}).status_code == 422
+        token = owner.post("/api/shares", json={**body, "usernames": ["@Alice", "alice", "BOB", "future"]}).json()["token"]
+        url = f"/api/s/{token}"
+        edit = f"/api/shares/{token}"
+
+        def access():
+            return [client.get(url).status_code for client in (guest, first, second, other, owner)]
+
+        assert access() == [401, 200, 200, 403, 200]
+        saved = owner.get("/api/state").json()["shares"][0]
+        assert saved["usernames"] == ["Alice", "BOB", "future"]
+        assert "extra_accounts" not in saved and "usernames" not in first.get(url).json()
+        # Simulate a binding saved before usernames became permanent.
+        db.execute("UPDATE users SET username = 'renamed' WHERE username = 'bob'")
+        db.execute("UPDATE users SET username = 'bob' WHERE username = 'eve'")
+        assert owner.put(edit, json={**body, "usernames": ["bob", "future"]}).status_code == 200
+        assert access() == [401, 403, 200, 403, 200]
+        future = TestClient(app)
+        signup(future, "listfuture@example.com", username="future")
+        assert future.get(url).status_code == 200
+        assert future.post("/api/auth/username", json={"username": "alternate"}).status_code == 403
+        assert future.get(url).status_code == 200
+        assert owner.put(edit, json={**body, "login_only": True}).status_code == 200
+        assert access() == [401, 200, 200, 200, 200]
+
+
 def test_share_links_for_accounts():
     with TestClient(app) as c:
         people = {n: TestClient(app) for n in ("pal", "rival")}
         signup(c, "host@example.com")
         for n, p in people.items():
-            signup(p, f"{n}@example.com")
-            assert p.post("/api/auth/username", json={"username": n}).status_code == 200
+            signup(p, f"{n}@example.com", username=n)
         pal, rival, anon = people["pal"], people["rival"], TestClient(app)
         sid, dtoken, body = new_shocker(c)
         token = c.post("/api/shares", json={**body, "login_only": True}).json()["token"]
@@ -384,20 +418,19 @@ def test_share_links_for_accounts():
             assert [press(anon), press(rival), press(pal), press(rival, "stop")] == [401, 403, 200, 200]
         assert who() == [401, 200, 403, 200]
 
-        # a rename keeps the link with the person, also after an edit, and not with whoever takes the old name
-        db.execute("UPDATE users SET username_changed_at = NULL")
-        assert pal.post("/api/auth/username", json={"username": "pal2"}).status_code == 200
-        assert rival.post("/api/auth/username", json={"username": "pal"}).status_code == 200
+        assert pal.post("/api/auth/username", json={"username": "pal2"}).status_code == 403
+        assert rival.post("/api/auth/username", json={"username": "pal"}).status_code == 403
         assert who() == [401, 200, 403, 200]
-        assert c.get("/api/state").json()["shares"][0]["username"] == "PAL"  # the new name isn't given away
+        assert c.get("/api/state").json()["shares"][0]["username"] == "PAL"
         edit(username="PAL", name="renamed")
         assert who() == [401, 200, 403, 200]
 
         # a name nobody has yet goes to the first account with it that opens the link
         edit(username="later")
         assert who() == [401, 403, 403, 200]
-        db.execute("UPDATE users SET username = 'Later' WHERE username = 'pal2'")
-        assert who() == [401, 200, 403, 200]
+        later = TestClient(app)
+        signup(later, "later@example.com", username="Later")
+        assert later.get(f"/api/s/{token}").status_code == 200
         assert c.post("/api/shares", json={**body, "username": "no spaces"}).status_code == 422
         edit()
         assert who() == [200] * 4
@@ -449,6 +482,38 @@ def test_old_unconfirmed_accounts_are_deleted():
         db.execute("DELETE FROM email_tokens WHERE user_id = (SELECT id FROM users WHERE email = 'old@purge.com')")
         auth.purge_unconfirmed()
         assert {r["email"] for r in db.execute("SELECT email FROM users WHERE email LIKE '%@purge.com'")} == {"asked@purge.com", "new@purge.com"}
+        assert c.post("/api/auth/register", json=details("old@purge.com")).status_code == 200
+
+
+@pytest.mark.parametrize("by_admin", [False, True])
+def test_retired_usernames(by_admin):
+    with TestClient(app) as c:
+        name = "Bob_Atlas" if by_admin else "Bob_Studio"
+        email = f"{name.lower()}@example.com"
+        signup(c, email, username=name)
+        if by_admin:
+            uid = db.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()["id"]
+            assert admin_client().delete(f"/api/admin/users/{uid}").status_code == 200
+        else:
+            assert c.post("/api/auth/delete-account", json={"password": PW}).status_code == 200
+        assert db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone() is None
+        assert db.execute("SELECT 1 FROM retired_usernames WHERE name_hash = ?", (sha(auth.looks(name)),)).fetchone()
+        for spelling in (name, name.upper(), name.replace("Bob_", "B0b-")):
+            assert c.post("/api/auth/register", json=details(email, username=spelling)).status_code == 409
+        # The email can be used again. First-time username selection must check the same reservations.
+        signup(c, email, username=name + "2")
+        db.execute("UPDATE users SET username = NULL WHERE email = ?", (email,))
+        assert c.post("/api/auth/username", json={"username": name}).status_code == 409
+        assert c.post("/api/auth/username", json={"username": name + "3"}).status_code == 200
+
+
+def test_admin_deleting_unconfirmed_signup_releases_name():
+    with TestClient(app) as c:
+        body = details("provisional@example.com", username="Provisional")
+        assert c.post("/api/auth/register", json=body).status_code == 200
+        uid = db.execute("SELECT id FROM users WHERE email = ?", (body["email"],)).fetchone()["id"]
+        assert admin_client().delete(f"/api/admin/users/{uid}").status_code == 200
+        assert c.post("/api/auth/register", json=body).status_code == 200
 
 
 def test_reserved_usernames():
@@ -460,27 +525,27 @@ def test_reserved_usernames():
     with TestClient(app) as c:
         for email in ("imp@example.com", "admin@example.com"):  # same answer, so it doesn't show who the admin is
             assert c.post("/api/auth/register", json=details(email, username="Admin")).status_code == 400
-        signup(c, "imp@example.com")
-        assert c.post("/api/auth/username", json={"username": "shocky"}).status_code == 400
-        assert admin_client().post("/api/auth/username", json={"username": "shocky"}).status_code == 200
+        assert c.post("/api/auth/register", json=details("imp@example.com", username="shocky")).status_code == 400
 
 
 def test_lookalike_usernames():
     with TestClient(app) as c:
-        signup(c, "look@example.com")
-        name = lambda n: c.post("/api/auth/username", json={"username": n}).status_code  # noqa: E731
-        assert [name("___"), name("---"), name("\u0430lice"), name("Lisa_Bob")] == [400, 400, 400, 200]
+        for invalid in ("___", "---", "\u0430lice", "no spaces", "ab"):
+            assert c.post("/api/auth/register", json=details("look@example.com", username=invalid)).status_code == 400
+        signup(c, "look@example.com", username="Lisa_Bob")
         other = TestClient(app)
         for n in ("lisa_bob", "Iisa_bob", "1isa-b0b", "li5a_Bob"):
             assert other.post("/api/auth/register", json=details("look2@example.com", username=n)).status_code == 409, n
-        db.execute("UPDATE users SET username_changed_at = NULL")
-        assert name("lisa-bob") == 200  # your own name doesn't block you
+        assert c.post("/api/auth/username", json={"username": "lisa-bob"}).status_code == 403
+        auth._hits.clear()
         # an unconfirmed sign-up can't hold a lookalike either, or both would exist once it confirms
         other.post("/api/auth/register", json=details("look2@example.com", username="z0rro"))
         other.post("/api/auth/register", json=details("look3@example.com", username="zorro"))
         assert db.execute("SELECT username FROM users WHERE email = 'look2@example.com'").fetchone()["username"] is None
-        db.execute("UPDATE users SET username = '___' WHERE email = 'look@example.com'")
-        assert name("___") == 200  # names from before these rules can stay
+        assert other.post("/api/auth/confirm", json={"token": link_token("confirm", "look2@example.com"), "password": PW}).status_code == 200
+        assert other.post("/api/auth/username", json={"username": "Lisa_Bob"}).status_code == 409
+        assert other.post("/api/auth/username", json={"username": "available"}).status_code == 200
+        assert other.post("/api/auth/username", json={"username": "another"}).status_code == 403
 
 
 def test_nicknames():
@@ -715,13 +780,12 @@ def test_deleting_an_account_leaves_nothing_behind():
     with TestClient(app) as c:
         owner, leaver = TestClient(app), TestClient(app)
         signup(owner, "stays@example.com")
-        signup(leaver, "leaves@example.com")
+        signup(leaver, "leaves@example.com", username="leaver")
         dev = leaver.post("/api/devices", json={"name": "esp"}).json()["id"]
         link.logs[dev].append({"at": 0, "line": "Wi-Fi name"})
         uid = db.execute("SELECT id FROM users WHERE email = 'stays@example.com'").fetchone()["id"]
         add = ("INSERT INTO logs (at, shocker, type, intensity, duration_ms, via, label, who, user_id) "
                "VALUES (?, 's', 'beep', 0, 300, 'share', 'l', ?, ?)")
-        assert leaver.post("/api/auth/username", json={"username": "leaver"}).status_code == 200
         db.execute(add, (time.time(), "@leaver", uid))
         db.execute(add, (time.time() - 31 * 86400, "old", uid))
         db.execute(add, (time.time() - 29 * 86400, "recent", uid))

@@ -52,23 +52,29 @@ async function showLog(pre) {
   if (stick) pre.scrollTop = pre.scrollHeight;
 }
 
-const deviceStatus = (d) => (d.online ? (d.latency_ms != null ? `online · ${d.latency_ms} ms` : "online") : "offline");
+function deviceInfo(d) {
+  const item = (label, value) => h("div", {}, label, h("code", {}, value));
+  return d.online ? [
+    item("Chip", d.info?.chip ?? "—"), item("Firmware", d.info?.fw ?? "—"),
+    item("Latency", d.latency_ms == null ? "—" : `${d.latency_ms} ms`),
+  ] : h("span", {}, "Expand for USB and Wi-Fi setup.");
+}
+
 let me, openSetup = null;  // device id whose setup panel should start open
 
 document.getElementById("logout").onclick = () => request("/api/auth/logout", { method: "POST" }).finally(() => location.replace("/login"));
 
-// In the Account tab, and before anything else for the rare account without one (see free_username)
-const usernameForm = (button) => h("form", { class: "card", onsubmit: act(async (e) => {
+// Only for confirmed accounts that still need to choose a name.
+const usernameForm = () => h("form", { class: "card", onsubmit: act(async (e) => {
     await api("/api/auth/username", { method: "POST", body: { username: field(e.target, "username") } });
     me = null;
   }) },
-  h("div", { class: "head" }, h("strong", {}, me.username ? "Username" : "Choose a username")),
-  h("p", { class: "dim" }, "This is the name other people see. Your email stays private. " + (me.username_locked_until
-    ? `You can change it again on ${when(me.username_locked_until)}.` : "You can change it once every 90 days.")),
+  h("div", { class: "head" }, h("strong", {}, "Choose a username")),
+  h("p", { class: "dim" }, "Your username is public and can’t be changed or reused after deletion."),
   h("div", { class: "fields" },
     labeled("Username", h("input", { name: "username", required: true, minlength: 3, maxlength: 20, pattern: "[A-Za-z0-9_\\-]+",
-      title: "Letters, numbers, - or _", autocomplete: "off", placeholder: "Username", value: me.username ?? "", disabled: !!me.username_locked_until })),
-    h("button", { disabled: !!me.username_locked_until }, button)));
+      title: "Letters, numbers, - or _", autocomplete: "off", placeholder: "Username" })),
+    h("button", { class: "primary" }, "Set username")));
 
 let totpSetup = null, recoveryCodes = null;  // QR while turning two-factor on; codes until you say you saved them
 
@@ -112,7 +118,9 @@ function totpCard() {
 
 function accountSection() {
   return [
-    usernameForm("Save"),
+    h("div", { class: "card" },
+      h("div", { class: "head" }, h("strong", {}, "@" + me.username)),
+      h("p", { class: "dim" }, "Your username is public and can’t be changed.")),
     totpCard(),
     h("div", { class: "card" },
       h("div", { class: "head" }, h("strong", {}, me.email)),
@@ -123,7 +131,7 @@ function accountSection() {
           try { await api("/api/auth/delete-account", { method: "POST", body: { password: e.target.elements.password.value } }); location.replace("/login"); }
           catch (err) { notify(err.message); }
         } },
-          h("p", { class: "dim" }, "This deletes your account with all its devices, shockers, share links and API keys. It can't be undone."),
+          h("p", { class: "dim" }, "This permanently deletes your account, devices, shockers, share links and API keys. Nobody can register your username again, including you."),
           h("div", { class: "fields" },
             labeled("Your password", h("input", { name: "password", type: "password", required: true, autocomplete: "current-password" })),
             h("button", { class: "shock" }, "Delete account")))))];
@@ -145,27 +153,37 @@ async function apiSection(s, act) {
     shown ? h("div", { class: "card" },
       h("div", { class: "head" }, h("strong", {}, "Your new key"), copyButton(shown, "Copy key")),
       h("p", { class: "dim" }, "Copy it now. It won't be shown again."),
-      h("code", {}, shown)) : null,
+      h("code", {}, shown), h("button", { onclick: e => e.currentTarget.closest(".card").remove() }, "Done")) : null,
 
-    keys.length ? h("div", { class: "card table" }, keys.map((k) => h("div", { class: "row" },
-      h("strong", { class: "grow" }, k.name),
-      h("span", { class: "meta" }, [k.scopes.join(" + "), ...limits(k),
-        k.last_used_at ? `used ${when(k.last_used_at)}` : "never used"].join(" · ")),
-      confirmButton("Delete", "Delete key?", () => api(`/api/auth/keys/${k.id}`, { method: "DELETE" })))))
-      : h("p", { class: "dim" }, "API keys let scripts, home automation and other apps control your shockers. Give each one its own key with only the permissions it needs."),
+    keys.length ? h("div", { class: "card keys" }, keys.map(k => h("details", { class: "key" },
+      h("summary", {}, h("div", {}, h("strong", {}, k.name),
+        h("p", { class: "dim" }, "Created " + new Date(k.created_at * 1000).toLocaleDateString())),
+        h("span", { class: "badge" + (k.scopes.includes("control") ? " write" : "") },
+          k.scopes.includes("control") ? (k.scopes.includes("read") ? "Read + control" : "Control") : "Read only"),
+        h("span", { class: "dim" }, k.last_used_at ? "Used " + when(k.last_used_at) : "Never used")),
+      h("div", { class: "stack" },
+        h("p", { class: "dim" }, limits(k).join(" · ") || "Can view devices and shockers."),
+        confirmButton("Revoke key", `Revoke “${k.name}”?`, () => api(`/api/auth/keys/${k.id}`, { method: "DELETE" }),
+          "danger", "Apps using this key will lose access immediately.")))))
+      : h("p", { class: "dim" }, "Create a separate key for each app and give it only the permissions it needs."),
 
-    adder("New API key", h("form", { class: "card", onsubmit: act(async (e) => {
+    adder("New API key", h("form", { class: "card", onchange: e => {
+      const form = e.currentTarget;
+      const limits = form.querySelector("fieldset");
+      limits.hidden = limits.disabled = !form.querySelector('[value="control"]').checked;
+    }, onsubmit: act(async (e) => {
         const f = e.target, checked = (n) => [...f.querySelectorAll(`[name=${n}]:checked`)].map((c) => c.value);
+        if (!checked("scope").length) throw Error("Select at least one permission.");
         const ids = checked("shocker").map(Number);
         newKey = (await api("/api/auth/keys", { method: "POST", body: {
           name: field(f, "name"), scopes: checked("scope"), types: checked("type"),
           shocker_ids: ids.length === s.shockers.length ? null : ids,  // all ticked = also future shockers
           max_intensity: +field(f, "max_i"), max_duration_ms: Math.round(field(f, "max_d") * 1000) } })).key;
       }) },
-      h("div", { class: "fields" }, labeled("Name", h("input", { name: "name", required: true, maxlength: 64, placeholder: "Name" }))),
+      h("div", { class: "fields" }, labeled("Key name", h("input", { name: "name", required: true, maxlength: 64, placeholder: "App or integration name" }))),
       h("div", { class: "group" }, h("span", {}, "Permissions"),
-        h("div", { class: "chips" }, Object.entries(SCOPES).map(([v, label]) => chip("scope", v, label, true)))),
-      h("div", { class: "group" }, h("span", {}, "Control limits"),
+        h("div", { class: "chips" }, Object.entries(SCOPES).map(([v, label]) => chip("scope", v, label, v === "read")))),
+      h("fieldset", { class: "group", hidden: true, disabled: true }, h("legend", {}, "Control limits"),
         h("div", { class: "chips" }, s.shockers.map((x) => chip("shocker", x.id, x.name, true))),
         h("div", { class: "chips" }, ["shock", "vibrate", "beep"].map((t) => chip("type", t, cap(t), true))),
         h("div", { class: "fields" },
@@ -175,10 +193,10 @@ async function apiSection(s, act) {
       h("div", { class: "actions" }, h("button", {}, "Create key")))),
 
     h("div", { class: "card" },
-      h("div", { class: "head" }, h("strong", {}, "Using a key"),
+      h("div", { class: "head" }, h("strong", {}, "Developer resources"),
         h("span", { class: "links" }, h("a", { href: `${WIKI}API`, target: "_blank", rel: "noopener" }, "Guide"),
           h("a", { href: "/api/docs", target: "_blank" }, "Reference"))),
-      s.shockers.length ? h("p", { class: "meta" }, "Shocker IDs: ", s.shockers.map((x) => `${x.name} = ${x.id}`).join(" · ")) : null),
+      s.shockers.length ? h("div", { class: "chips" }, "Shocker IDs", s.shockers.map(x => h("span", { class: "badge" }, x.name, " ", h("code", {}, x.id)))) : null),
   ];
 }
 
@@ -203,7 +221,8 @@ async function adminSection() {
       u.email === me.email ? null : [
         h("button", { class: "quiet", onclick: act(() => api(`/api/admin/users/${u.id}`, { method: "POST", body: { disabled: !u.disabled } })) },
           u.disabled ? "Enable" : "Disable"),
-        confirmButton("Delete", "Delete user and all their data?", () => api(`/api/admin/users/${u.id}`, { method: "DELETE" }), "quiet danger")]))),
+        confirmButton("Delete", "Permanently delete this account?", () => api(`/api/admin/users/${u.id}`, { method: "DELETE" }), "quiet danger",
+          u.confirmed && u.username ? `@${u.username} will remain unavailable for registration.` : "")]))),
     invites.length ? h("div", { class: "card table" }, invites.map((i) => h("div", { class: "row" },
       h("span", { class: "grow" }, i.sent_to ? ["Invite sent to ", hiddenEmail(i.sent_to)] : "Invite link"),
       h("span", { class: "meta" }, `not used yet · expires ${when(i.expires_at)}`),
@@ -218,10 +237,10 @@ async function adminSection() {
       h("p", { class: "dim" }, "Makes a link to the sign-up page that works even when sign-ups are closed. They fill in their own details, and can use a different email.")))];
 }
 
-// A dashed "+ label" button that unfolds into the form; stays open after an error so input isn't lost
-const adder = (label, form) => h("details", { class: "adder" }, h("summary", {}, "+ " + label), form);
+// load() places the creation form under its page heading.
+const adder = (label, form) => h("div", { class: "adder", "data-label": "+ " + label, hidden: true }, form);
 
-let editShare = null, state;  // token of the share link being edited; the last /api/state
+let state;  // last /api/state
 // Run an action, then re-render; failures show as an alert and leave the form as typed
 const act = (fn) => async (e) => {
   e?.preventDefault?.();
@@ -242,53 +261,144 @@ function notify(message) {
   toastTimer = setTimeout(() => toast.classList.remove("show"), 5000);
 }
 
-// Destructive buttons confirm on themselves: the first click arms it for 4 s, the second does it
-function confirmButton(label, ask, fn, cls = "quiet") {
-  const b = h("button", { type: "button", class: cls, onclick: (e) => {
-    if (b.classList.contains("armed")) return act(fn)(e);
-    b.classList.add("armed");
-    b.textContent = ask;
-    setTimeout(() => { b.classList.remove("armed"); b.textContent = label; }, 4000);
-  } }, label);
-  return b;
+// Keep cancellation focused and require a separate, named confirmation.
+function confirmButton(label, question, fn, cls = "quiet", consequence = "", placement = null) {
+  const start = h("button", { type: "button", class: cls, onclick: () => toggle(true) }, label);
+  const cancel = h("button", { type: "button", onclick: () => toggle(false) }, "Cancel");
+  const panel = h("div", { class: "confirm", hidden: true, onkeydown: e => {
+    if (e.key === "Escape") toggle(false);
+  } }, h("strong", {}, question), consequence && h("p", { class: "dim" }, consequence),
+    h("div", { class: "actions" }, cancel, h("button", { type: "button", class: "danger", onclick: act(fn) }, label)));
+  function toggle(open) {
+    start.hidden = open;
+    panel.hidden = !open;
+    if (placement) placement.menu.open = false;
+    (open ? cancel : placement?.menu.querySelector("summary") ?? start).focus();
+  }
+  if (placement) {
+    placement.card.append(panel);
+    return h("div", { class: "confirmation" }, start);
+  }
+  return h("div", { class: "confirmation" }, start, panel);
 }
 
-// Create (no sh) or edit a share link. Editing keeps the URL; expiry is re-entered as hours from now.
-function shareForm(sh, s = state) {
+function shockerRow(x, device, limits) {
+  const menu = h("details", { class: "options" },
+    h("summary", { "aria-label": `More options for ${x.name}` }, "•••"));
+  const card = controlCard({ ...x, online: device?.online }, limits,
+    body => api("/api/control", { method: "POST", body }),
+    [h("span", { class: "meta", title: `RF ID ${x.rf_id}` }, device?.name), menu]);
+  menu.append(confirmButton("Remove shocker", `Remove ${x.name}?`,
+    () => api(`/api/shockers/${x.id}`, { method: "DELETE" }), "danger",
+    `This removes ${x.name} from ${device?.name}. To use it again, you’ll need to add it back.`, { menu, card }));
+  return card;
+}
+
+function openShareEditor(s, sh) {
+  const dialog = h("dialog", { class: "share-editor", "aria-labelledby": "editor-title", onclose: () => dialog.remove() });
+  const error = h("p", { class: "editor-error", role: "alert" });
+  const save = h("button", { class: "primary", type: "submit" }, sh ? "Save changes" : "Create link");
+  const close = () => dialog.close();
   const left = sh?.expires_at ? Math.max(0, Math.ceil((sh.expires_at - Date.now() / 1000) / 360) / 10) : "";
-  // Typed by hand and never checked or suggested, so it can't be used to find out who has an account
-  const username = h("input", { name: "username", minlength: 3, maxlength: 21, pattern: "@?[A-Za-z0-9_\\-]+", title: "Letters, numbers, - or _",
-    autocomplete: "off", spellcheck: "false", placeholder: "Username", value: sh?.username ?? "" });
-  const usernameField = labeled("Username", username);
-  const who = h("select", { name: "who", onchange: () => { usernameField.hidden = !(username.required = who.value === "username"); username.disabled = usernameField.hidden; } },
-    h("option", { value: "anyone" }, "Anyone with the link"), h("option", { value: "account" }, "Anyone logged in"), h("option", { value: "username" }, "One account"));
-  who.value = sh?.username ? "username" : sh?.login_only ? "account" : "anyone";
+  // No account suggestions or existence checks. Only show what the owner entered.
+  const names = new Map((sh?.usernames ?? []).map(name => [name.toLowerCase(), name]));
+  const tags = h("div", { class: "chips" });
+  const input = h("input", { id: "share-names", autocomplete: "off", spellcheck: "false",
+    placeholder: "@alex, @sam", "aria-describedby": "names-hint", oninput: () => input.setCustomValidity(""),
+    onkeydown: e => {
+      if (!e.isComposing && (e.key === "Enter" || e.key === ",")) {
+        e.preventDefault();
+        addNames();
+      }
+    } });
+  function renderNames() {
+    tags.replaceChildren(...Array.from(names, ([key, name]) =>
+      h("button", { type: "button", "aria-label": `Remove @${name}`, onclick: () => {
+        names.delete(key);
+        renderNames();
+        input.focus();
+      } }, "@" + name, h("span", { "aria-hidden": "true" }, " ×"))));
+  }
+  function addNames() {
+    const pending = input.value.split(/[,\s]+/).filter(Boolean);
+    if (pending.some(name => !/^@?[A-Za-z0-9_-]{3,20}$/.test(name))) {
+      input.setCustomValidity("Each username needs 3–20 letters, numbers, hyphens or underscores.");
+    } else if (!pending.length && !names.size) {
+      input.setCustomValidity("Add at least one username.");
+    } else {
+      input.setCustomValidity("");
+      for (const raw of pending) {
+        const name = raw.replace(/^@/, "");
+        if (!names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+      }
+      input.value = "";
+      renderNames();
+    }
+    return input.reportValidity();
+  }
+  renderNames();
+  const usernameField = h("div", { class: "share-names field" },
+    h("label", { for: input.id }, "Allowed usernames"), tags,
+    h("div", {}, input, h("button", { type: "button", onclick: () => { addNames(); input.focus(); } }, "Add")),
+    h("p", { class: "dim", id: "names-hint" }, "Press Enter to add a name or paste a comma-separated list. Guests must log in."));
+  const who = h("select", { name: "who", onchange: () => {
+    usernameField.hidden = input.disabled = who.value !== "usernames";
+  } }, h("option", { value: "anyone" }, "Anyone with the link"), h("option", { value: "account" }, "Anyone logged in"),
+    h("option", { value: "usernames" }, "Specific usernames"));
+  who.value = names.size ? "usernames" : sh?.login_only ? "account" : "anyone";
   who.dispatchEvent(new Event("change"));
-  const done = act(async (e) => {
+  const done = async (e) => {
+    e.preventDefault();
+    if (save.disabled) return;
+    if (who.value === "usernames" && !addNames()) return;
     const f = e.target, checked = (n) => [...f.querySelectorAll(`[name=${n}]:checked`)].map((c) => c.value);
     const body = { name: field(f, "name"), shocker_ids: checked("shocker").map(Number), types: checked("type"),
       max_intensity: +field(f, "max_i"), max_duration_ms: Math.round(field(f, "max_d") * 1000),
       expires_hours: +field(f, "exp") || null, cooldown_s: +field(f, "cool"),
-      login_only: who.value === "account", username: who.value === "username" ? field(f, "username") : "" };
-    await (sh ? api(`/api/shares/${sh.token}`, { method: "PUT", body }) : api("/api/shares", { method: "POST", body }));
-    editShare = null;
-  });
-  return h("form", { class: "card", onsubmit: done },
-    sh ? h("div", { class: "head" }, h("strong", {}, `Edit ${sh.name}`)) : null,
-    h("div", { class: "fields" },
-      labeled("Name", h("input", { name: "name", required: true, maxlength: 64, placeholder: "Name", value: sh?.name ?? "" })),
-      labeled("Max intensity %", h("input", { name: "max_i", type: "number", min: 0, max: 100, value: sh?.max_intensity ?? 30, required: true }), true),
-      labeled("Max seconds", h("input", { name: "max_d", type: "number", min: 0.3, max: 30, step: 0.1, value: sh ? sh.max_duration_ms / 1000 : 2, required: true }), true),
-      labeled("Cooldown seconds", h("input", { name: "cool", type: "number", min: 0, max: 86400, placeholder: "None", value: sh?.cooldown_s || "",
-        title: "Wait after each action ends before the link can be used again" }), true),
-      labeled("Expires in hours", h("input", { name: "exp", type: "number", min: 0.1, step: "any", placeholder: "Never", value: left }), true)),
-    h("div", { class: "fields" }, labeled("Who can use it", who), usernameField),
-    h("div", { class: "group" }, h("span", {}, "Shockers"),
-      h("div", { class: "chips" }, s.shockers.map((x) => chip("shocker", x.id, x.name, sh ? sh.shocker_ids.includes(x.id) : true)))),
-    h("div", { class: "group" }, h("span", {}, "Allowed"),
-      h("div", { class: "chips" }, ["shock", "vibrate", "beep"].map((t) => chip("type", t, cap(t), sh ? sh.types.includes(t) : t !== "shock")))),
-    h("div", { class: "actions" }, h("button", {}, sh ? "Save" : "Create link"),
-      sh ? h("button", { type: "button", class: "quiet", onclick: () => { editShare = null; load(); } }, "Cancel") : null));
+      login_only: who.value === "account", usernames: who.value === "usernames" ? [...names.values()] : undefined };
+    save.disabled = true;
+    error.textContent = "";
+    try {
+      await (sh ? api(`/api/shares/${sh.token}`, { method: "PUT", body }) : api("/api/shares", { method: "POST", body }));
+    } catch (err) {
+      error.textContent = err.message;
+      save.disabled = false;
+      return;
+    }
+    close();
+    load().catch(err => notify(err.message));
+  };
+  const number = (label, unit, name, props) => labeled(label,
+    h("span", { class: "quantity" }, h("input", { type: "number", name, ...props }), h("span", {}, unit)));
+  const choices = (title, options) => h("fieldset", {},
+    h("legend", {}, title), h("div", { class: "chips" }, options));
+  dialog.append(h("form", { onsubmit: done },
+    h("header", {}, h("h2", { id: "editor-title" }, sh ? "Edit share link" : "New share link"),
+      h("button", { type: "button", class: "quiet", "aria-label": "Close", onclick: close }, "×")),
+    h("div", { class: "editor-body" },
+      h("div", { class: "access-fields" },
+        labeled("Link name", h("input", { name: "name", required: true, maxlength: 64, value: sh?.name ?? "", autofocus: true })),
+        labeled("Who can use it", who), usernameField),
+      choices("Shockers", s.shockers.map(x => chip("shocker", x.id, x.name, sh ? sh.shocker_ids.includes(x.id) : true))),
+      choices("Allowed actions", ["shock", "vibrate", "beep"].map(t => chip("type", t, cap(t), sh ? sh.types.includes(t) : t !== "shock"))),
+      h("div", { class: "limit-fields" },
+        number("Max intensity", "%", "max_i", { min: 0, max: 100, value: sh?.max_intensity ?? 30, required: true }),
+        number("Max duration", "s", "max_d", { min: 0.3, max: 30, step: 0.1, value: sh ? sh.max_duration_ms / 1000 : 2, required: true }),
+        number("Cooldown", "s", "cool", { min: 0, max: 86400, placeholder: "None", value: sh?.cooldown_s || "" }),
+        number("Expires in", "hr", "exp", { min: 0.1, step: "any", placeholder: "Never", value: left }))),
+    h("footer", {}, error, h("button", { type: "button", class: "quiet", onclick: close }, "Cancel"), save)));
+  app.append(dialog);
+  dialog.showModal();
+}
+
+function actionIcon(type) {
+  const paths={Stop:'M6 6h12v12H6z',Beep:'M3 9h4l5-4v14l-5-4H3z M16 9q3 3 0 6 M19 6q6 6 0 12',Vibrate:'M10 4h4q2 0 2 2v12q0 2-2 2h-4q-2 0-2-2V6q0-2 2-2Z M5 8q-2 4 0 8 M19 8q2 4 0 8 M2 6q-3 6 0 12 M22 6q3 6 0 12',Shock:'M14 2 4 14h7l-1 8 10-12h-7z'};
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", paths[cap(type)] || "");
+  svg.append(path);
+  return h("span", { class: "icon " + type, "aria-hidden": "true" }, svg);
 }
 
 let logFilter = "";  // "" = everything, "web", "api", or "share:<link name>"
@@ -298,27 +408,47 @@ async function logSection(s) {
   const entries = await api("/api/logs?" + new URLSearchParams({ limit: 500, ...(filterVia && { via: filterVia }),
     ...(filterName.length && { label: filterName.join(":") }) }));
   const shareNames = [...new Set([...(filterName.length ? [filterName.join(":")] : []), ...s.shares.map((x) => x.name), ...entries.filter((e) => e.via === "share").map((e) => e.label)])];
-  const via = (e) => e.via === "web" ? "Website" : e.via === "api" ? `API key "${e.label}"` : `Share link "${e.label}"`;
-  const what = (e) => e.type === "stop" ? "Stop" : `${cap(e.type)} ${e.type === "beep" ? "" : e.intensity + "% · "}${(e.duration_ms / 1000).toFixed(1)} s`;
+  const via = e => e.via === "web" ? "Website" : e.via === "api" ? "API key" : "Share link";
+  const what = e => e.type === "stop" ? "" : `${e.type === "beep" ? "" : e.intensity + "% · "}${(e.duration_ms / 1000).toFixed(1)} s`;
   const filter = h("select", { "aria-label": "Show", onchange: (e) => { logFilter = e.target.value; load(); } },
-    h("option", { value: "" }, "Everything"), h("option", { value: "web" }, "Website"), h("option", { value: "api" }, "API keys"),
+    h("option", { value: "" }, "All sources"), h("option", { value: "web" }, "Website"), h("option", { value: "api" }, "API keys"),
     shareNames.map((n) => h("option", { value: `share:${n}` }, `Share link "${n}"`)));
   filter.value = logFilter;
-  return [
-    h("div", { class: "fields" }, h("label", { class: "field", style: "flex: 0 1 280px" }, h("span", {}, "Show"), filter),
-      h("p", { class: "dim grow" }, "Newest first · keeps the latest 1000 from each source, up to 30 days")),
-    entries.length ? h("div", { class: "card table" }, entries.map((e) => h("div", { class: "row" },
-      h("span", { class: "meta", title: new Date(e.at * 1000).toLocaleString() }, when(e.at)),
-      h("strong", { class: e.type === "shock" ? "logged shock" : "logged" }, what(e)),
-      h("span", { class: "grow" }, e.shocker),
-      h("span", { class: "meta" }, e.who ? `${via(e)} · ${e.who}` : via(e)))))
-    : h("p", { class: "dim" }, logFilter ? "Nothing from this source yet." : "Nothing sent yet."),
-  ];
+  const list = h("div", { class: "history" });
+  const search = h("input", { type: "search", placeholder: "Search activity", "aria-label": "Search activity", oninput: draw });
+  const count = h("span", { class: "dim", role: "status" });
+  function draw() {
+    const query = search.value.trim().toLowerCase();
+    const rows = entries.filter(e => [e.who, e.shocker, via(e), e.label, e.type, what(e), when(e.at)].join(" ").toLowerCase().includes(query));
+    count.textContent = plural(rows.length, "result");
+    list.replaceChildren();
+    let group, previous;
+    for (const e of rows) {
+      const date = new Date(e.at * 1000);
+      const day = date.toLocaleDateString(undefined, { dateStyle: "medium" });
+      if (day !== previous) {
+        previous = day;
+        group = h("div", { class: "card" }, h("div", { class: "event legend" },
+          ["Time", "Action", "Shocker", "Sent by", "Source"].map(label => h("span", {}, label))));
+        list.append(h("h2", {}, day), group);
+      }
+      group.append(h("div", { class: "event" },
+        h("time", {}, date.toLocaleTimeString(undefined, { hour12: false })),
+        h("div", { class: "event-action" }, actionIcon(e.type), h("div", {}, h("strong", {}, cap(e.type)), h("div", { class: "meta" }, what(e)))),
+        h("span", {}, e.shocker), h("span", { class: "sender" }, e.who || "Unknown"),
+        h("div", { class: "source" }, e.label ? [h("span", { class: "dim" }, via(e)), `“${e.label}”`] : via(e))));
+    }
+    if (!rows.length) list.append(h("p", { class: "dim" }, "No matching activity. ",
+      h("button", { class: "quiet", onclick: () => { logFilter = ""; load(); } }, "Clear filters")));
+  }
+  draw();
+  return [h("div", { class: "filters" }, search, filter, count), list,
+    h("p", { class: "dim" }, "Search covers the latest 500 entries from the selected source. Up to 1,000 per source are kept for 30 days.")];
 }
 
 async function load() {
   me ??= await api("/api/auth/me");
-  if (!me.username) return app.replaceChildren(usernameForm("Continue"));
+  if (!me.username) return app.replaceChildren(usernameForm());
   const s = state = await api("/api/state");
   const device = Object.fromEntries(s.devices.map((d) => [d.id, d]));
   const shockerName = Object.fromEntries(s.shockers.map((x) => [x.id, x.name]));
@@ -328,13 +458,10 @@ async function load() {
   const tabs = {
     shockers: ["Shockers", () => [
       s.shockers.length ? null : h("p", { class: "dim" }, s.devices.length
-        ? "No shockers yet. Add one below."
+        ? "No shockers yet. Choose Add shocker to get started."
         : h("span", {}, "Start by adding an ESP32 under ", h("a", { href: "#devices" }, "Devices"), ".")),
       h("div", { class: "grid" },
-        s.shockers.map((x) => controlCard({ ...x, online: device[x.device_id]?.online }, all,
-          (body) => api("/api/control", { method: "POST", body }),
-          [h("span", { class: "meta", title: `RF ID ${x.rf_id}` }, device[x.device_id]?.name),
-           del("Delete", "Delete shocker?", `/api/shockers/${x.id}`)]))),
+        s.shockers.map(x => shockerRow(x, device[x.device_id], all))),
       s.devices.length ? adder("Add shocker", h("form", { class: "card", onsubmit: act((e) => api("/api/shockers", { method: "POST", body: {
           device_id: +field(e.target, "device"), name: field(e.target, "name"),
           rf_id: field(e.target, "rf") === "" ? null : +field(e.target, "rf") } })) },
@@ -348,34 +475,31 @@ async function load() {
     shares: ["Share links", () => [
       s.shares.length ? null : h("p", { class: "dim" }, "Share links let someone else control chosen shockers, within limits you set."),
       h("div", { class: "stack" }, s.shares.map((sh) => {
-        if (editShare === sh.token) return shareForm(sh);
         const url = `${location.origin}/s/${sh.token}`;
         const limits = [sh.shocker_ids.map((i) => shockerName[i] ?? "deleted shocker").join(", "),
           sh.types.map(cap).join(", "), `up to ${sh.max_intensity}%`, `up to ${(sh.max_duration_ms / 1000).toFixed(1)} s`,
           sh.cooldown_s ? `${sh.cooldown_s} s cooldown` : null,
-          sh.username ? `only @${sh.username}` : sh.login_only ? "logged-in accounts only" : null,
+          sh.usernames.length ? "Only " + sh.usernames.map(name => "@" + name).join(", ") : sh.login_only ? "logged-in accounts only" : null,
           sh.expires_at ? `${sh.expires_at < Date.now() / 1000 ? "expired" : "expires"} ${when(sh.expires_at)}` : "no expiry"].filter(Boolean);
         return h("div", { class: "card" },
           h("div", { class: "head" }, h("strong", {}, sh.name),
             copyButton(url, "Copy link"),
             h("a", { class: "quiet-link", href: "#logs", onclick: () => (logFilter = `share:${sh.name}`) }, "Log"),
-            h("button", { class: "quiet", onclick: () => { editShare = sh.token; load(); } }, "Edit"),
+            h("button", { class: "quiet", onclick: () => openShareEditor(s, sh) }, "Edit"),
             h("button", { class: "quiet", "aria-pressed": String(!!sh.disabled), onclick: act(() => api(`/api/shares/${sh.token}`, { method: "POST", body: { disabled: !sh.disabled } })) },
-              "Pause"),
-            del("Revoke", "Revoke link?", `/api/shares/${sh.token}`)),
+              sh.disabled ? "Resume" : "Pause"),
+            del("Revoke", `Revoke “${sh.name}”?`, `/api/shares/${sh.token}`)),
           h("p", { class: "dim" }, limits.join(" · ")));
-      })),
-      s.shockers.length ? adder("New share link", shareForm()) : null]],
+      }))]],
 
     logs: ["Log", () => logSection(s)],
 
     devices: ["Devices", () => [
-      h("div", { class: "stack" }, s.devices.map((d) => h("div", { class: "card" },
-        h("div", { class: "head" },
-          h("span", { class: "dot" + (d.online ? " on" : ""), "data-device": d.id }),
-          h("strong", {}, d.name),
-          h("span", { class: "meta", "data-device-status": d.id }, deviceStatus(d)),
-          del("Delete", "Delete with its shockers?", `/api/devices/${d.id}`)),
+      h("div", { class: "stack" }, s.devices.map(d => h("details", {
+        class: "card device", open: openSetup === d.id || (!d.online && s.devices.length === 1 && !s.shockers.length)
+      }, h("summary", {}, h("div", { class: "identity" }, h("strong", {}, d.name), connectionBadge(d.id, d.online)),
+        h("div", { class: "specs", "data-device-status": d.id }, deviceInfo(d))),
+      h("div", { class: "stack" },
         h("div", { "data-device-pin": d.id, "data-sig": JSON.stringify(d.info) }, pinControl(d)),
         h("details", { ontoggle: (e) => e.target.open && showLog(e.target.querySelector("pre")) },
           h("summary", {}, "Log"), h("pre", { class: "log", "data-device-log": d.id }, "Loading")),
@@ -383,7 +507,8 @@ async function load() {
           h("summary", {}, d.online ? "Set up again over USB" : "Set up over USB"),
           setupPanel(d, () => { openSetup = null; load(); })),
         h("details", { id: `hotspot-${d.id}` }, h("summary", {}, "Set up over Wi-Fi hotspot"),
-          hotspotPanel(d))))),
+          hotspotPanel(d)),
+        del("Delete device", `Delete ${d.name} and all its shockers?`, `/api/devices/${d.id}`))))),
       adder("Add device", h("form", { class: "card", onsubmit: act(async (e) => {
           openSetup = (await api("/api/devices", { method: "POST", body: { name: field(e.target, "name") } })).id;
         }) },
@@ -397,22 +522,65 @@ async function load() {
   };
 
   const fallback = s.devices.length ? "shockers" : "devices";
-  const current = tabs[location.hash.slice(1)] ? location.hash.slice(1) : fallback;
-  document.getElementById("tabs").replaceChildren(...Object.entries(tabs).map(([id, [label]]) =>
-    h("a", { href: "#" + id, "aria-current": id === current ? "page" : null }, label)));
-  app.replaceChildren(...nodes([await tabs[current][1]()]));
+  const current = Object.hasOwn(tabs, location.hash.slice(1)) ? location.hash.slice(1) : fallback;
+  const tab = id => h("a", { href: "#" + id, "aria-current": id === current ? "page" : null }, tabs[id][0]);
+  const secondary = ["api", "account", "users"].filter(id => tabs[id]);
+  document.getElementById("tabs").replaceChildren(
+    ...["shockers", "devices", "shares", "logs"].map(tab),
+    h("div", { class: "secondary" }, secondary.map(tab)),
+    h("details", { class: "more" }, h("summary", {}, "More"), h("div", {}, secondary.map(tab))));
+  const content = nodes([await tabs[current][1]()]);
+  if (s !== state) return;
+  const adderIndex = content.findIndex(el => el.matches?.(".adder"));
+  const add = adderIndex < 0 ? null : content.splice(adderIndex, 1)[0];
+  const title = { api: "API keys", logs: "Activity log" }[current] || tabs[current][0];
+  const heading = h("div", { class: "page-title" }, h("div", {}, h("h1", {}, title),
+    h("p", { class: "dim", id: "summary" })));
+  if (current === "shares" && s.shockers.length) {
+    heading.append(h("button", { class: "primary", onclick: () => openShareEditor(s) }, "+ New share link"));
+  }
+  if (add) {
+    const trigger = h("button", { class: "primary", "aria-expanded": "false", onclick: () => {
+      add.hidden = !add.hidden;
+      trigger.setAttribute("aria-expanded", String(!add.hidden));
+      if (!add.hidden) add.querySelector("input")?.focus();
+    } }, add.dataset.label);
+    heading.append(trigger);
+    (add.querySelector(".actions") || add.querySelector(".fields:last-child"))?.append(h("button", {
+      type: "button", class: "quiet", onclick: () => { trigger.click(); trigger.focus(); }
+    }, "Cancel"));
+  }
+  app.dataset.page = current;
+  app.replaceChildren(...nodes([heading, add, content]));
+  updateSummary(s);
+}
+
+function updateSummary(s) {
+  const summary = document.getElementById("summary");
+  if (!summary) return;
+  const page = app.dataset.page;
+  if (page === "devices" || page === "shockers") {
+    const items = page === "devices" ? s.devices : s.shockers;
+    const online = new Set(s.devices.filter(d => d.online).map(d => d.id));
+    const n = items.filter(x => online.has(x.device_id ?? x.id)).length;
+    summary.textContent = items.length ? `${n} of ${items.length} online` : "";
+  } else if (page === "api") {
+    summary.textContent = plural(app.querySelectorAll(".key").length, "active key");
+  } else if (page === "shares") summary.textContent = plural(s.shares.length, "link");
 }
 
 // Keep online dots and latency current without re-rendering (which would wipe open forms and pairing codes)
 setInterval(async () => {
   if (document.hidden) return;
   const s = await request("/api/state").catch(() => null);
-  for (const d of s?.devices ?? []) {
+  if (!s) return;
+  updateSummary(s);
+  for (const d of s.devices) {
     document.querySelectorAll(`.dot[data-device="${d.id}"]`).forEach((dot) => {
       dot.classList.toggle("on", d.online);
-      if (dot.title) dot.title = d.online ? "Device online" : "Device offline";
+      dot.textContent = d.online ? "Online" : "Offline";
     });
-    document.querySelectorAll(`[data-device-status="${d.id}"]`).forEach((el) => (el.textContent = deviceStatus(d)));
+    document.querySelectorAll(`[data-device-status="${d.id}"]`).forEach((el) => el.replaceChildren(...nodes([deviceInfo(d)])));
     document.querySelectorAll(`[data-device-pin="${d.id}"]`).forEach((el) => {
       const sig = JSON.stringify(d.info);
       if (el.dataset.sig === sig) return;  // unchanged: leave the select alone
@@ -420,9 +588,22 @@ setInterval(async () => {
       el.replaceChildren(...nodes([pinControl(d)]));
     });
   }
-  document.querySelectorAll("details[open] pre[data-device-log]").forEach(showLog);
+  document.querySelectorAll("details[open] > pre[data-device-log]").forEach(showLog);
 }, 5000);
 
+document.addEventListener("click", e => {
+  for (const menu of document.querySelectorAll(".options[open], .more[open]")) {
+    if (!menu.contains(e.target) || e.target.closest("a")) menu.open = false;
+  }
+});
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  const menu = e.target.closest(".options[open], .more[open]");
+  if (menu) {
+    menu.open = false;
+    menu.querySelector("summary").focus();
+  }
+});
 addEventListener("hashchange", () => load().catch(() => {}));
 load().catch(() => {});
 </script>

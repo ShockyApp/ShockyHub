@@ -46,9 +46,11 @@ async def state(user: dict = Depends(requires("read"))):
         d["info"] = link.info.get(d["id"])  # fw, chip, pin, pins; None while offline
     shockers = rows("SELECT s.* FROM shockers s JOIN devices d ON d.id = s.device_id "
                     "WHERE d.user_id = ? ORDER BY s.id", user["id"])
-    shares = rows("SELECT token, name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s, disabled, login_only, username "
+    shares = rows("SELECT token, name, shocker_ids, types, max_intensity, max_duration_ms, expires_at, cooldown_s, disabled, login_only, username, extra_accounts "
                   "FROM shares WHERE user_id = ? ORDER BY name", user["id"])
     for s in shares:
+        extra = json.loads(s.pop("extra_accounts"))
+        s["usernames"] = [s["username"], *extra] if s["username"] else []
         s["shocker_ids"], s["types"] = json.loads(s["shocker_ids"]), json.loads(s["types"])
         if user["key"]:  # the token is all it takes to use a link, and a key mustn't get past its own limits that way
             s["token"] = None

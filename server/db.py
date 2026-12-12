@@ -17,11 +17,13 @@ PRAGMA synchronous = NORMAL;  -- no disk sync per command; a power cut can lose 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL,
     confirmed INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
-    username TEXT, username_changed_at REAL,  -- chosen after the first login; the only name other users see
+    username TEXT,  -- permanent once confirmed, or chosen once after login if missing
     -- two-factor login: on once totp_last (the last 30 s step used, so a code works once) is set; recovery codes hashed, as JSON
     totp_secret TEXT, totp_last INTEGER, recovery_codes TEXT,
     invite TEXT);  -- token_hash of the invite an unconfirmed account signed up with
 CREATE UNIQUE INDEX IF NOT EXISTS users_username ON users (username COLLATE NOCASE);
+-- No account ID, email or original spelling is needed to prevent reuse.
+CREATE TABLE IF NOT EXISTS retired_usernames (name_hash TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Invite links open the sign-up page while sign-ups are closed. Used up when the new account is confirmed, so a typo in
 -- the email doesn't waste one. sent_to is only for the admin's list.
 CREATE TABLE IF NOT EXISTS invites (
@@ -58,15 +60,18 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS logs_user ON logs (user_id, id);
 CREATE INDEX IF NOT EXISTS logs_source ON logs (user_id, via, label, id);
 -- cooldown_s: wait after each action ends, for everyone using the link; busy_until: when its last action ends
--- login_only: visitors need an account. username: only this one, as the owner typed it. It may not exist, and the owner is
--- never told. username_id: the account it meant when saved or first used, so a rename can't hand the link to someone else.
+-- Keep the first recipient in the original columns for compatibility. Additional names map to
+-- account IDs (or null until first use). Never release a binding when an account is renamed.
 CREATE TABLE IF NOT EXISTS shares (
     token TEXT PRIMARY KEY, name TEXT NOT NULL, shocker_ids TEXT NOT NULL, types TEXT NOT NULL,
     max_intensity INTEGER NOT NULL, max_duration_ms INTEGER NOT NULL, expires_at REAL,
     cooldown_s INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0, busy_until REAL NOT NULL DEFAULT 0,
-    login_only INTEGER NOT NULL DEFAULT 0, username TEXT, username_id INTEGER,
+    login_only INTEGER NOT NULL DEFAULT 0, username TEXT, username_id INTEGER, extra_accounts TEXT NOT NULL DEFAULT '{}',
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE);
 """)
+
+if not any(col["name"] == "extra_accounts" for col in db.execute("PRAGMA table_info(shares)")):
+    db.execute("ALTER TABLE shares ADD COLUMN extra_accounts TEXT NOT NULL DEFAULT '{}'")
 
 
 def new_hotspot_pass() -> str:

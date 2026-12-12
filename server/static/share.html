@@ -10,7 +10,7 @@
 <script src="/static/ui.js"></script>
 </head>
 <body>
-<main id="app" class="share"></main>
+<main class="share"><div class="wordmark"><img src="/static/logo.svg" alt="">Shocky</div><div id="app"></div></main>
 <script>
 const token = location.pathname.split("/").pop();
 const app = document.getElementById("app");
@@ -35,17 +35,20 @@ Promise.all([request(`/api/s/${token}`), request("/api/auth/me").catch(() => nul
       throw e;
     }
   };
-  const limits = [`Up to ${s.max_intensity}%`, `up to ${(s.max_duration_ms / 1000).toFixed(1)} s`,
-    s.cooldown_s ? `${s.cooldown_s} s cooldown` : null, s.expires_at ? `link expires ${when(s.expires_at)}` : null].filter(Boolean);
+  const timing = [
+    s.cooldown_s ? `${s.cooldown_s} s cooldown` : null,
+    s.expires_at ? `Link expires ${when(s.expires_at)}` : null,
+  ].filter(Boolean).join(" · ");
 
   // Logged in: the server names you by your account. Otherwise ask for a nickname before showing the controls.
   const render = () => {
     const nick = localStorage.getItem(NICK);
-    const who = me?.username ? h("p", { class: "dim" }, `Signed in as ${me.username}`)
-      : nick ? h("p", { class: "dim" }, `You're ${nick} · `, h("a", { href: "#", onclick: (e) => { e.preventDefault(); ask(nick); } }, "Change"))
+    const who = me?.username ? h("p", { class: "viewer" }, "Signed in as ", h("strong", {}, "@"+me.username))
+      : nick ? h("p", { class: "viewer" }, "Your guest nickname ", h("strong", {}, nick), h("a", { href: "#", onclick: (e) => { e.preventDefault(); ask(nick); } }, "Change"))
       : null;
     app.replaceChildren(...nodes([
-      h("header", { class: "top" }, h("h1", {}, s.name), h("p", { class: "meta" }, limits.join(" · ")), who, s.cooldown_s ? ready : null),
+      h("header", { class: "top" }, h("h1", {}, "Shared controls"),
+        timing ? h("p", { class: "meta" }, timing) : null, who, s.cooldown_s ? ready : null),
       me?.username || nick ? h("div", { class: "stack" }, s.shockers.map((x) => controlCard(x, s, send))) : nickForm()]));
     tick();
   };
@@ -55,12 +58,12 @@ Promise.all([request(`/api/s/${token}`), request("/api/auth/me").catch(() => nul
       render();
     } },
     h("div", { class: "head" }, h("strong", {}, "What should we call you?")),
-    h("p", { class: "dim" }, "The person who shared this link sees this name next to what you send. It's saved in this browser. By continuing you confirm you're 18 or over and agree to the ",
-      h("a", { href: "/terms", target: "_blank" }, "terms and privacy policy"), "."),
-    h("div", { class: "fields" },
-      h("label", { class: "field" }, h("span", {}, "Nickname"),
-        h("input", { name: "nick", required: true, maxlength: 32, autocomplete: "nickname", value: current, autofocus: true })),
-      h("button", { class: "stop" }, "Continue")));
+    h("p", { class: "dim" }, "The sender sees your nickname next to your activity. This browser will remember it for next time."),
+    h("label", { class: "field" }, h("span", {}, "Your nickname"),
+      h("input", { name: "nick", required: true, maxlength: 32, autocomplete: "nickname", placeholder: "Enter a nickname", pattern: ".*\\S.*", value: current, autofocus: true })),
+    h("button", { class: "primary" }, "Continue"),
+    h("p", { class: "dim" }, "By continuing, you confirm you’re 18 or older and agree to the ",
+      h("a", { href: "/terms", target: "_blank" }, "terms and privacy policy"), "."));
   const ask = (current) => {
     app.replaceChildren(app.firstChild, nickForm(current));
     app.querySelector("input[name=nick]").focus();
