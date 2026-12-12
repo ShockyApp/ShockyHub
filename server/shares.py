@@ -5,7 +5,7 @@ import math
 import secrets
 import time
 import unicodedata
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -27,7 +27,8 @@ class NewShare(BaseModel):
     expires_hours: float | None = Field(None, gt=0, le=24 * 365)
     cooldown_s: int = Field(0, ge=0, le=86400, description="Wait after each action ends, shared by everyone using the link")
     login_only: bool = False
-    username: str = Field("", pattern=r"^(@?[A-Za-z0-9_-]{3,20})?$")  # only this account; empty = no limit
+    username: str = Field("", pattern=r"^(@?[A-Za-z0-9_-]{3,20})?$")  # older clients
+    usernames: list[Annotated[str, Field(pattern=r"^@?[A-Za-z0-9_-]{3,20}$")]] | None = Field(None, min_length=1)
 
 
 class ShareSwitch(BaseModel):
@@ -41,7 +42,20 @@ def owned_shockers(user_id: int, ids: list[int]) -> list[dict]:
                 f"WHERE d.user_id = ? AND s.id IN ({','.join('?' * len(ids))})", user_id, *ids)
 
 
-COLUMNS = ("name", "shocker_ids", "types", "max_intensity", "max_duration_ms", "expires_at", "cooldown_s", "login_only", "username", "username_id")
+COLUMNS = ("name", "shocker_ids", "types", "max_intensity", "max_duration_ms", "expires_at", "cooldown_s",
+           "login_only", "username", "username_id", "extra_accounts")
+
+
+def account_values(accounts: dict) -> tuple:
+    """Split the ordered allowlist into the original recipient and the remaining bindings."""
+    first = next(iter(accounts), None)
+    return first, accounts.pop(first, None), json.dumps(accounts)
+
+
+def recipients(share) -> dict:
+    if not share or not share["username"]:
+        return {}
+    return {share["username"]: share["username_id"], **json.loads(share["extra_accounts"])}
 
 
 def share_values(body: NewShare, user: dict, old=None) -> tuple:
@@ -49,14 +63,25 @@ def share_values(body: NewShare, user: dict, old=None) -> tuple:
     ids = sorted(set(body.shocker_ids))
     if len(owned_shockers(user["id"], ids)) != len(ids):
         raise HTTPException(404, "No such shocker")
-    username, username_id = body.username.removeprefix("@") or None, None
-    if username and old and old["username"] == username:
-        username_id = old["username_id"]  # still the same person, even if they've been renamed since
-    elif username and (account := one("SELECT id FROM users WHERE username = ? COLLATE NOCASE AND confirmed = 1", username)):
-        username_id = account["id"]  # the answer is the same either way, so this can't be used to look people up
+    if body.username and body.usernames:
+        raise HTTPException(422, "Provide usernames or username, not both")
+    names = body.usernames or ([body.username] if body.username else [])
+    previous = {name.lower(): uid for name, uid in recipients(old).items()}
+    accounts = {}
+    seen = set()
+    for raw in names:
+        name = raw.removeprefix("@")
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if key not in previous:
+            account = one("SELECT id FROM users WHERE username = ? COLLATE NOCASE AND confirmed = 1", name)
+            previous[key] = account["id"] if account else None
+        accounts[name] = previous[key]
     expires = time.time() + body.expires_hours * 3600 if body.expires_hours else None
     return (body.name, json.dumps(ids), json.dumps(sorted(set(body.types))), body.max_intensity, body.max_duration_ms, expires,
-            body.cooldown_s, body.login_only, username, username_id)
+            body.cooldown_s, body.login_only, *account_values(accounts))
 
 
 @router.post("/shares", include_in_schema=False)
@@ -73,7 +98,7 @@ async def add_share(body: NewShare, user: dict = Depends(browser_user)):
 @router.put("/shares/{token}", include_in_schema=False)
 async def edit_share(token: str, body: NewShare, user: dict = Depends(browser_user)):
     """Change a link's name and limits. The URL stays the same; expires_hours counts from now (null = never)."""
-    old = one("SELECT username, username_id FROM shares WHERE token = ? AND user_id = ?", token, user["id"])
+    old = one("SELECT username, username_id, extra_accounts FROM shares WHERE token = ? AND user_id = ?", token, user["id"])
     if not old:
         raise HTTPException(404, "No such share link")
     db.execute(f"UPDATE shares SET {', '.join(c + ' = ?' for c in COLUMNS)} WHERE token = ?", (*share_values(body, user, old), token))
@@ -115,11 +140,16 @@ def load_share(token: str, user: dict | None, stopping: bool = False):
         return s
     if not user:
         raise HTTPException(401, "Log in to use this link")
-    if s["username"] and s["username_id"] is None and (user["username"] or "").lower() == s["username"].lower():
-        db.execute("UPDATE shares SET username_id = ? WHERE token = ?", (user["id"], token))  # they signed up after it was made
-    elif s["username"] and s["username_id"] != user["id"]:
-        raise HTTPException(403, "This link is for a different account")
-    return s
+    accounts = recipients(s)
+    if not accounts or user["id"] in accounts.values():
+        return s
+    for name, uid in accounts.items():
+        if uid is None and name.lower() == (user["username"] or "").lower():
+            accounts[name] = user["id"]
+            db.execute("UPDATE shares SET username = ?, username_id = ?, extra_accounts = ? WHERE token = ?",
+                       (*account_values(accounts), token))
+            return s
+    raise HTTPException(403, "Your account is not on this link’s access list")
 
 
 def wait_s(s) -> float:

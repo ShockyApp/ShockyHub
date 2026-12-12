@@ -1,0 +1,202 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shocky · UI guide</title>
+<link rel="stylesheet" href="../server/static/ui.css">
+<style>
+/* Guide layout only. The examples use the same stylesheet as the app. */
+.guide-nav { display:flex; gap:18px; flex-wrap:wrap; padding:16px 0; border-bottom:1px solid var(--line); align-items:center }
+.guide-nav .wordmark { margin-right:auto }
+.guide-nav a { text-decoration:none }
+.guide-section { margin:32px 0; scroll-margin-top:16px }
+.guide-section > p { max-width:76ch; margin:8px 0 16px; color:var(--text-2) }
+.guide-section > h2 { font-size:20px; font-weight:600 }
+.palette { display:grid; grid-template-columns:repeat(auto-fit,minmax(138px,1fr)); gap:12px }
+.swatch { padding:12px; border:1px solid var(--line); border-radius:12px }
+.swatch::before { content:""; display:block; height:36px; border-radius:7px; background:var(--sample); margin-bottom:10px; border:1px solid var(--line) }
+.swatch code { display:block }
+.guide-section pre { max-height:340px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:16px; background:var(--deep); border-radius:9px; font:13px/1.6 var(--mono) }
+.guide-section ul { margin:0; padding-left:20px; display:grid; gap:10px }
+@media(max-width:680px){.guide-nav .wordmark{flex-basis:100%}.guide-nav{gap:12px}}
+</style>
+</head>
+<body>
+<header class="guide-nav">
+  <span class="wordmark"><img src="../server/static/logo.svg" alt="">Shocky</span>
+  <a href="#starter">Starter</a><a href="#colours">Colours</a><a href="#patterns">Patterns</a><a href="#review">Review</a>
+</header>
+<main>
+<section class="guide-section" id="starter">
+  <div class="page-title"><h1>UI guide</h1><button id="copy">Copy template</button></div>
+  <p>Use this example to start a list or settings page. It uses the classes in <a href="../server/static/ui.css">ui.css</a>. Copy the markup into the app, rename the fields and connect your own handlers. The examples here run in memory.</p>
+  <p id="feedback" role="status" hidden></p>
+  <div id="example">
+<!-- Start of reusable page content -->
+<div class="stack">
+  <div class="page-title">
+    <div><h1>Projects</h1><p class="dim" id="total">1 project</p></div>
+    <button type="button" class="primary" aria-expanded="false" aria-controls="create">+ Add project</button>
+  </div>
+  <form class="card" id="create" hidden>
+    <label class="field"><span>Project name</span>
+      <input name="project" required maxlength="64" pattern=".*\S.*" placeholder="Project name">
+    </label>
+    <div class="actions">
+      <button class="primary">Save project</button>
+      <button type="button" class="quiet">Cancel</button>
+    </div>
+  </form>
+  <div class="stack" id="items">
+    <details class="card device">
+      <summary>
+        <div class="identity"><strong>Studio</strong><span class="badge">Draft</span></div>
+        <div class="specs"><div>Owner<code>You</code></div><div>Updated<code>Today</code></div></div>
+      </summary>
+      <div class="stack">
+        <p class="dim">Keep secondary information and management actions here.</p>
+        <div class="confirmation">
+          <button type="button" class="quiet danger" aria-expanded="false">Remove project…</button>
+          <div class="confirm" hidden>
+            <strong>Remove Studio?</strong>
+            <p class="dim">This removes the project from this list.</p>
+            <div class="actions">
+              <button type="button">Cancel</button>
+              <button type="button" class="danger">Remove project</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
+  </div>
+</div>
+<!-- End of reusable page content -->
+  </div>
+  <details id="source"><summary>View template HTML</summary><pre tabindex="0"></pre></details>
+</section>
+<section class="guide-section" id="colours">
+  <h2>Colour and type</h2>
+  <p>Use the shared CSS variables. The swatches below read their current values from the app. Reserve amber for the main action, focus and selected navigation. Pair status colours with words.</p>
+  <div class="palette"></div>
+  <p>Use sentence case and the system font. Set page titles with <code>.page-title h1</code>, names with <code>.identity strong</code> and supporting text with <code>.dim</code>. Use <code>.meta</code> or <code>code</code> for timestamps, IDs and versions.</p>
+</section>
+<section class="guide-section" id="patterns">
+  <h2>Layout and interaction</h2>
+  <div class="grid">
+    <section class="card">
+      <div class="head"><strong>Page structure</strong></div>
+      <ul>
+        <li>Use one page title and one primary action. Put an add form immediately below the heading.</li>
+        <li>Use <code>.stack</code> for rows and <code>.grid</code> for two equal columns. At 680 px the grid stacks.</li>
+        <li>Use <code>.card</code> for related content. Keep names and status visible when details close. Let long names wrap.</li>
+        <li>Use a 4 px spacing scale, 8–12 px gaps and 16–20 px panel padding. Keep content within 1040 px and sign-in forms within 416 px.</li>
+      </ul>
+    </section>
+    <section class="card">
+      <div class="head"><strong>Forms and actions</strong></div>
+      <ul>
+        <li>Keep labels visible. Explain units, limits and who can see a value. Separate object names from user identities.</li>
+        <li>For a numeric readout, show the value at rest and reveal the input on focus. Support typing, Enter and blur.</li>
+        <li>Keep destructive actions inside details or a menu. Confirm the name and consequence, focus Cancel first and support Escape.</li>
+        <li>Reserve solid off-white for Stop. Keep it visible and separate from other actions wherever it applies.</li>
+      </ul>
+    </section>
+  </div>
+</section>
+<section class="guide-section" id="review">
+  <h2>Before shipping</h2>
+  <div class="stack">
+    <label class="chip"><input type="checkbox">Check phone and desktop widths with long names, empty lists and errors.</label>
+    <label class="chip"><input type="checkbox">Tab through controls. Check focus, 44 px touch targets and reduced motion.</label>
+    <label class="chip"><input type="checkbox">Preserve edits and open details when refreshing data. Hide stale readings.</label>
+    <label class="chip"><input type="checkbox">Use the app’s h() helper or textContent for user text. Keep permissions and secrets out of examples.</label>
+  </div>
+</section>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+const template = $('#example').innerHTML.trim();
+$('#source pre').textContent = template;
+function announce(message) {
+  $('#feedback').hidden = false;
+  $('#feedback').textContent = message;
+}
+$('#copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(template);
+    announce('Template HTML copied.');
+  } catch {
+    $('#source').open = true;
+    const range = document.createRange();
+    range.selectNodeContents($('#source pre'));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    announce('Template selected. Use your browser’s Copy command.');
+  }
+};
+const styles = getComputedStyle(document.documentElement);
+for (const [token, role] of Object.entries({
+  bg:'Canvas', card:'Panel', raised:'Button', deep:'Input', line:'Divider', 'line-strong':'Border',
+  text:'Text', muted:'Secondary', accent:'Primary', ok:'Online', danger:'Danger fill'
+})) {
+  const tile = document.createElement('div');
+  tile.className = 'swatch';
+  tile.style.setProperty('--sample', 'var(--' + token + ')');
+  tile.textContent = role;
+  for (const text of ['--' + token, styles.getPropertyValue('--' + token).trim()]) {
+    const code = document.createElement('code');
+    code.textContent = text;
+    tile.append(code);
+  }
+  $('.palette').append(tile);
+}
+const add = $('[aria-controls="create"]'), form = $('#create'), items = $('#items');
+const prototypeRow = items.firstElementChild.cloneNode(true);
+function updateTotal() {
+  const n = items.childElementCount;
+  $('#total').textContent = n === 0 ? 'No projects yet' : n + (n === 1 ? ' project' : ' projects');
+}
+function showForm(open) {
+  form.hidden = !open;
+  add.setAttribute('aria-expanded', String(open));
+  if (!open) form.reset();
+  (open ? form.elements.project : add).focus();
+}
+add.onclick = () => showForm(form.hidden);
+$('#create .quiet').onclick = () => showForm(false);
+form.onsubmit = event => {
+  event.preventDefault();
+  const row = prototypeRow.cloneNode(true);
+  const name = form.elements.project.value.trim();
+  row.querySelector('.identity strong').textContent = name;
+  row.querySelector('.confirm strong').textContent = 'Remove ' + name + '?';
+  items.prepend(row);
+  updateTotal();
+  showForm(false);
+};
+function confirmRemoval(row, open) {
+  const trigger = row.querySelector('.quiet'), panel = row.querySelector('.confirm');
+  trigger.hidden = open;
+  trigger.setAttribute('aria-expanded', String(open));
+  panel.hidden = !open;
+  (open ? panel.querySelector('button') : trigger).focus();
+}
+items.onclick = event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  const row = button.closest('details');
+  if (button.matches('.confirm .danger')) {
+    row.remove();
+    updateTotal();
+    add.focus();
+  } else confirmRemoval(row, button.matches('.quiet'));
+};
+$('#example').onkeydown = event => {
+  if (event.key !== 'Escape') return;
+  if (form.contains(event.target)) showForm(false);
+  if (event.target.closest('.confirm')) confirmRemoval(event.target.closest('details'), false);
+};
+</script>
+</body>
+</html>

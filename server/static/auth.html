@@ -13,6 +13,7 @@
 <main class="auth">
   <a class="wordmark" href="/login"><img src="/static/logo.svg" alt="">Shocky</a>
   <div id="app" class="card"></div>
+  <nav class="links"><a href="https://wiki.shocky.app/" target="_blank" rel="noopener">Getting started ↗</a><a href="/terms">Terms and privacy</a></nav>
 </main>
 <script>
 const app = document.getElementById("app");
@@ -32,7 +33,7 @@ function captcha(cfg) {
 
 function form(title, fields, button, submit, footer) {
   const status = h("p", { class: "status", role: "status" });
-  const btn = h("button", { class: "stop" }, button);
+  const btn = h("button", { class: "primary" }, button);
   return h("form", { onsubmit: async (e) => {
       e.preventDefault();
       btn.disabled = true;
@@ -43,10 +44,19 @@ function form(title, fields, button, submit, footer) {
     h("h1", {}, title), fields, h("div", { class: "actions" }, btn), status, footer && h("p", { class: "dim links" }, footer));
 }
 
-const field = (label, props) => h("label", { class: "field" }, h("span", {}, label), h("input", { required: true, ...props }));
+function field(label, props, hint, forgot = false) {
+  const input = h("input", { required: true, id: props.name, ...props });
+  const toggle = props.type === "password" ? h("button", { type: "button", class: "reveal", onclick: () => {
+    input.type = input.type === "password" ? "text" : "password";
+    toggle.textContent = input.type === "password" ? "Show" : "Hide";
+  } }, "Show") : null;
+  return h("div", { class: "field" },
+    h("div", { class: "bar" }, h("label", { for: props.name }, label), forgot ? a("/forgot", "Forgot password?") : null),
+    h("div", { class: "entry-field" }, input, toggle), hint ? h("p", { class: "dim" }, hint) : null);
+}
 // Two-factor code when resetting a password, hidden until the server asks for it. submit() resolves to true once the server is happy.
 function codeField() {
-  const el = field("Code", { name: "code", required: false, maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" });
+  const el = field("Authenticator or recovery code", { name: "code", required: false, maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" });
   const input = el.querySelector("input");
   el.hidden = true;
   return { el, async submit(path, body, status) {
@@ -68,7 +78,7 @@ function enter() {
 function askCode(token) {
   app.replaceChildren(form("Two-factor login", [
       h("p", { class: "dim" }, "Enter the code from your authenticator app, or a recovery code."),
-      field("Code", { name: "code", maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" })],
+      field("Authenticator or recovery code", { name: "code", maxlength: 32, autocomplete: "one-time-code", spellcheck: "false" })],
     "Continue", async (f) => {
       await post("/api/auth/login/code", { token, code: f.code.value });
       enter();
@@ -76,7 +86,8 @@ function askCode(token) {
   app.querySelector("input").focus();
 }
 const post = (path, body) => request(path, { method: "POST", body });
-const done = (title, text) => app.replaceChildren(h("h1", {}, title), h("p", { class: "dim" }, text));
+const done = (title, text) => app.replaceChildren(h("h1", {}, title), h("p", { class: "dim" }, text),
+  h("p", { class: "links" }, a("/login", "Back to log in")));
 const agree = () => h("label", { class: "agree" }, h("input", { type: "checkbox", required: true }),
   h("span", {}, "I'm 18 or over and agree to the ", h("a", { href: "/terms", target: "_blank" }, "terms and privacy policy")));
 const a = (href, text) => h("a", { href }, text);
@@ -85,34 +96,35 @@ const a = (href, text) => h("a", { href }, text);
   const cfg = await request("/api/auth/config");
   const cap = captcha(cfg);
   const code = codeField();
-  const signupLink = cfg.registration_open ? a("/register", "Create an account") : null;
+  const signupLink = cfg.registration_open ? ["New to Shocky? ", a("/register", "Create an account")] : null;
 
   if (mode === "login") {
     if (await request("/api/auth/me").then(() => true, () => false)) return enter();
     app.replaceChildren(form("Log in", [
-        field("Email", { name: "email", type: "email", autocomplete: "email", autofocus: true }),
-        field("Password", { name: "password", type: "password", autocomplete: "current-password" }), cap.box],
+        field("Email", { name: "email", type: "email", autocomplete: "email", placeholder: "you@example.com", autofocus: true }),
+        field("Password", { name: "password", type: "password", autocomplete: "current-password" }, null, true), cap.box],
       "Log in", async (f) => {
         let r;
         try { r = await post("/api/auth/login", { email: f.email.value, password: f.password.value, turnstile: cap.value() }); }
         catch (err) { cap.reset(); throw err; }
         if (r.totp) askCode(r.totp); else enter();
-      }, [a("/forgot", "Forgot password"), signupLink, h("a", { href: WIKI, target: "_blank", rel: "noopener" }, "Getting started"), a("/terms", "Terms and privacy")]));
+      }, signupLink));
   } else if (mode === "register") {
     if (!cfg.registration_open && !token) return done("Sign-ups are closed", "Ask the person running this server for an invite");
-    app.replaceChildren(form("Create an account", [
+    app.replaceChildren(form(token ? "Accept your invite" : "Create an account", [
         field("Username", { name: "username", minlength: 3, maxlength: 20, pattern: "[A-Za-z0-9_\\-]+", title: "Letters, numbers, - or _",
-          autocomplete: "off", autofocus: true, placeholder: "The name other people see" }),
-        field("Email", { name: "email", type: "email", autocomplete: "email", placeholder: "Kept private" }),
-        field("Password", { name: "password", type: "password", minlength: 10, autocomplete: "new-password", placeholder: "At least 10 characters" }), agree(), cap.box],
+          autocomplete: "off", autofocus: true }, "Your username is public and can’t be changed or reused after deletion. Use 3–20 letters, numbers, hyphens or underscores."),
+        field("Email", { name: "email", type: "email", autocomplete: "email", placeholder: "you@example.com" }),
+        field("Password", { name: "password", type: "password", minlength: 10, autocomplete: "new-password" }, "Use at least 10 characters."), agree(), cap.box],
       "Create account", async (f) => {
         try { await post("/api/auth/register", { username: f.username.value, invite: token, email: f.email.value, password: f.password.value, turnstile: cap.value() }); }
         finally { cap.reset(); }
         done("Check your email", `We sent a confirmation link to ${f.email.value.trim()}. It works for 24 hours`);
-      }, [a("/login", "I already have an account")]));
+      }, ["Already have an account? ", a("/login", "Log in")]));
   } else if (mode === "forgot") {
     app.replaceChildren(form("Reset your password", [
-        field("Email", { name: "email", type: "email", autocomplete: "email", autofocus: true }), cap.box],
+        h("p", { class: "dim" }, "Enter your account email and we’ll send you a reset link."),
+        field("Email", { name: "email", type: "email", autocomplete: "email", placeholder: "you@example.com", autofocus: true }), cap.box],
       "Send reset link", async (f) => {
         try { await post("/api/auth/forgot", { email: f.email.value, turnstile: cap.value() }); }
         finally { cap.reset(); }
@@ -127,8 +139,8 @@ const a = (href, text) => h("a", { href }, text);
         location.replace("/");
       }, [a("/forgot", "Forgot password"), a("/login", "Log in to get a new link")]));
   } else if (mode === "reset") {
-    app.replaceChildren(form("Choose a password", [
-        field("Password", { name: "password", type: "password", minlength: 10, autocomplete: "new-password", autofocus: true, placeholder: "At least 10 characters" }), code.el],
+    app.replaceChildren(form("Choose a new password", [
+        field("New password", { name: "password", type: "password", minlength: 10, autocomplete: "new-password", autofocus: true, placeholder: "At least 10 characters" }), code.el],
       "Set password", async (f, status) => {
         if (await code.submit("/api/auth/reset", { token, password: f.password.value }, status)) location.replace("/");
       }, [a("/forgot", "Get a new link")]));
